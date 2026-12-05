@@ -393,10 +393,9 @@ pub(crate) fn transfer_capsule<'a>(
                 "Write-back status unavailable · {} target(s)",
                 overview.unavailable_count
             ),
-            Locale::Chinese => format!(
-                "写回状态暂无法读取 · {} 个目录",
-                overview.unavailable_count
-            ),
+            Locale::Chinese => {
+                format!("写回状态暂无法读取 · {} 个目录", overview.unavailable_count)
+            }
         }
     } else if overview.active_count > 0 {
         let pending_count = totals.pending_files.max(1);

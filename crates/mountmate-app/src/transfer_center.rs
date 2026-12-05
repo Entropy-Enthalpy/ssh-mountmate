@@ -108,13 +108,15 @@ pub(crate) fn connection_view<'a>(
                 ProgressTone::Normal
             };
             content = content
-                .push(text(transfer_label(locale, snapshot, false)).size(13).style(
-                    if tone == ProgressTone::Danger {
-                        theme::text_danger
-                    } else {
-                        theme::text_secondary
-                    },
-                ))
+                .push(
+                    text(transfer_label(locale, snapshot, false))
+                        .size(13)
+                        .style(if tone == ProgressTone::Danger {
+                            theme::text_danger
+                        } else {
+                            theme::text_secondary
+                        }),
+                )
                 .push(
                     progress_bar(0.0..=100.0, snapshot.percentage as f32)
                         .girth(Length::Fixed(3.0))

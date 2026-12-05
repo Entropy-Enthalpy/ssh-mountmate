@@ -497,9 +497,8 @@ async fn reorder_preserves_original_order_on_reentry_and_mode_switch() {
         .collect();
     app.refresh_mount_targets();
 
-    let order = |app: &App| -> Vec<String> {
-        app.servers.iter().map(|server| server.id.clone()).collect()
-    };
+    let order =
+        |app: &App| -> Vec<String> { app.servers.iter().map(|server| server.id.clone()).collect() };
 
     drop(app.update(Message::ConnectionSortMenuChanged(
         ConnectionSortMenuAction::AdjustSavedOrder,

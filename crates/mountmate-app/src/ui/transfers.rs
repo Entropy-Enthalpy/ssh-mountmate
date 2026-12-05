@@ -312,14 +312,14 @@ pub(crate) fn center_view(app: &App) -> Element<'_, Message> {
         ),
     );
 
-    let overall_tone =
-        if totals.errors > 0 || totals.out_of_space || overview.unavailable_count > 0 {
-            ProgressTone::Danger
-        } else if overview.transient_error_count > 0 {
-            ProgressTone::Warning
-        } else {
-            ProgressTone::Normal
-        };
+    let overall_tone = if totals.errors > 0 || totals.out_of_space || overview.unavailable_count > 0
+    {
+        ProgressTone::Danger
+    } else if overview.transient_error_count > 0 {
+        ProgressTone::Warning
+    } else {
+        ProgressTone::Normal
+    };
     let (overview_icon, overview_icon_tone) =
         if totals.errors > 0 || totals.out_of_space || overview.unavailable_count > 0 {
             (Icon::Alert, IconTone::Danger)

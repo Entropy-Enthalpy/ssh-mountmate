@@ -9,7 +9,7 @@ pub struct FeedbackRequest {
     generation: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum WritebackState<'a> {
     /// Persistent transfer status read failure (`failures >= 3`).
     Unavailable(&'a String),

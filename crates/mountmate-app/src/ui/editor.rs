@@ -545,10 +545,9 @@ fn ssh_import_mode_switch<'a>(
             )
             .padding([6, 12])
             .style(move |t, s| theme::button_pill(t, s, single_selected))
-            .on_press_maybe(
-                (!locked && !single_selected)
-                    .then_some(Message::ConnectionSourceChanged(ConnectionSource::SshConfig)),
-            ),
+            .on_press_maybe((!locked && !single_selected).then_some(
+                Message::ConnectionSourceChanged(ConnectionSource::SshConfig)
+            ),),
             button(
                 text(match locale {
                     Locale::English => "Batch import (SSH config / file)",
