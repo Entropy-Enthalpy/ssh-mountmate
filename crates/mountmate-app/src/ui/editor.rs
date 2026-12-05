@@ -16,7 +16,7 @@ use mountmate_core::credential::CredentialKind;
 use mountmate_core::{AuthMethod, ConnectionMethod};
 
 use super::UiMessage;
-use super::components::{hairline, top_bar};
+use super::components::{hairline, sai_micro_badge, top_bar};
 use super::svg_icons::{Icon, IconTone, icon};
 use super::theme;
 use crate::connection_editor::{MappingRow, MountpointPreflight, RemotePathChange};
@@ -412,26 +412,15 @@ fn scenario_cards<'a>(
     locale: Locale,
     locked: bool,
 ) -> Element<'a, Message> {
-    let card_btn = |source: ConnectionSource, kind: Icon, title: &'a str, desc: &'a str| {
+    let card_btn = |source, leading: Element<'a, Message>, title: &'a str, desc: &'a str| {
         let selected = active == source
             || (source == ConnectionSource::SshConfigBatch
                 && active == ConnectionSource::SshConfig);
         button(
             column![
-                row![
-                    icon(
-                        kind,
-                        18.0,
-                        if selected {
-                            IconTone::Accent
-                        } else {
-                            IconTone::Secondary
-                        },
-                    ),
-                    text(title).size(13).font(theme::font_semibold()),
-                ]
-                .spacing(8)
-                .align_y(Center),
+                row![leading, text(title).size(13).font(theme::font_semibold())]
+                    .spacing(8)
+                    .align_y(Center),
                 text(desc).size(11).style(theme::text_secondary),
             ]
             .spacing(5)
@@ -443,43 +432,65 @@ fn scenario_cards<'a>(
         .on_press_maybe((!locked).then_some(Message::ConnectionSourceChanged(source)))
     };
 
+    let manual_selected = active == ConnectionSource::Manual;
+    let import_selected = matches!(
+        active,
+        ConnectionSource::SshConfigBatch | ConnectionSource::SshConfig
+    );
+
     let mut cards = row![
         card_btn(
             ConnectionSource::SaiCluster,
-            Icon::StorageArray,
+            sai_micro_badge(),
             match locale {
-                Locale::English => "Connect HPC High-Speed Storage",
-                Locale::Chinese => "连接超算高速存储",
+                Locale::English => "SAI Parallel Storage",
+                Locale::Chinese => "SAI 超算存储",
             },
             match locale {
                 Locale::English => {
-                    "Direct compute-node parallel storage for fast local read and write"
+                    "One-click SAI sign-in for cluster workspaces shared with compute nodes"
                 }
-                Locale::Chinese => "直连计算节点并行存储，海量数据与算例本地直读直写",
+                Locale::Chinese => "浏览器一键授权登录，直选并行存储工作目录，与计算节点共享读写",
             },
         ),
         card_btn(
             ConnectionSource::Manual,
-            Icon::ServerStack,
+            icon(
+                Icon::ServerStack,
+                17.0,
+                if manual_selected {
+                    IconTone::Accent
+                } else {
+                    IconTone::Secondary
+                },
+            ),
             match locale {
-                Locale::English => "Remote Server (SSH / SFTP)",
-                Locale::Chinese => "远程服务器（SSH / SFTP）",
+                Locale::English => "SSH / SFTP Server",
+                Locale::Chinese => "SSH / SFTP 服务器",
             },
             match locale {
-                Locale::English => "Connect any SSH server by host, user and credentials",
-                Locale::Chinese => "填写主机地址、账号与凭据",
+                Locale::English => "Mount any Linux server directory with host, user & key",
+                Locale::Chinese => "填写主机地址、账号与私钥或密码，挂载任意 Linux 目录",
             },
         ),
         card_btn(
             ConnectionSource::SshConfigBatch,
-            Icon::Import,
+            icon(
+                Icon::Import,
+                17.0,
+                if import_selected {
+                    IconTone::Accent
+                } else {
+                    IconTone::Secondary
+                },
+            ),
             match locale {
                 Locale::English => "Import SSH Config",
                 Locale::Chinese => "导入 SSH 配置",
             },
             match locale {
-                Locale::English => "Batch import hosts from ~/.ssh/config",
-                Locale::Chinese => "从本地配置文件勾选批量导入",
+                Locale::English => "Preview and batch import from ~/.ssh/config or JSON",
+                Locale::Chinese => "从 ~/.ssh/config 或配置文件预览并批量导入",
             },
         ),
     ]
@@ -490,7 +501,7 @@ fn scenario_cards<'a>(
     if active == ConnectionSource::SshConfig {
         cards = cards.push(card_btn(
             ConnectionSource::SshConfig,
-            Icon::Document,
+            icon(Icon::Document, 17.0, IconTone::Accent),
             locale.connection_source(ConnectionSource::SshConfig),
             match locale {
                 Locale::English => "Linked single SSH host",
@@ -507,15 +518,15 @@ fn sai_wizard_stepper<'a>(active_step: u8, locale: Locale) -> Element<'a, Messag
         (
             1u8,
             match locale {
-                Locale::English => "1. Browser sign-in",
-                Locale::Chinese => "1. 浏览器登录",
+                Locale::English => "1. Sign in to SAI",
+                Locale::Chinese => "1. 登录 SAI 账号",
             },
         ),
         (
             2u8,
             match locale {
-                Locale::English => "2. Choose directories",
-                Locale::Chinese => "2. 勾选授权目录",
+                Locale::English => "2. Choose authorized directories",
+                Locale::Chinese => "2. 勾选授权并行存储目录",
             },
         ),
         (

@@ -8,11 +8,11 @@ use iced::widget::{
 use iced::{Border, Center, Color, Element, Fill, Length};
 use mountmate_core::winfsp;
 use mountmate_core::{
-    AccentColor, AppearanceMode, CredentialStorage, FontScale, MountBackend, VERSION,
+    APP_NAME, AccentColor, AppearanceMode, CredentialStorage, FontScale, MountBackend, VERSION,
 };
 
 use super::components::{StatusTone, hairline, status_dot, top_bar, vertical_hairline};
-use super::svg_icons::{Icon, IconTone, icon};
+use super::svg_icons::{Icon, IconTone, icon, sai_mountmate_logo};
 use super::theme::{self, ProgressTone};
 use super::{CachePreset, SettingsSection, UiMessage};
 use crate::i18n::{LanguagePreference as Language, Locale, TextKey};
@@ -418,19 +418,31 @@ fn general_section<'a>(
         }
     }
 
-    // Updates card
+    // Brand attribution + software updates card
+    let brand_logo = container(sai_mountmate_logo(34.0))
+        .width(Length::Fixed(42.0))
+        .height(Length::Fixed(42.0))
+        .center_x(Length::Fixed(42.0))
+        .center_y(Length::Fixed(42.0))
+        .style(|t| theme::logo_tile(t, 10.0));
+
     let mut update_col = column![
         row![
+            brand_logo,
             column![
+                row![
+                    text(APP_NAME).size(14).font(theme::font_semibold()),
+                    text(format!("v{VERSION}"))
+                        .size(12)
+                        .style(theme::text_muted),
+                ]
+                .spacing(6)
+                .align_y(Center),
                 text(match locale {
-                    Locale::English => "Software updates",
-                    Locale::Chinese => "软件更新",
-                })
-                .size(14)
-                .font(theme::font_medium()),
-                text(match locale {
-                    Locale::English => format!("Version {VERSION}"),
-                    Locale::Chinese => format!("当前版本 {VERSION}"),
+                    Locale::English => {
+                        "Open-source by SAI (MIT) · SSH/SFTP & parallel storage mounting"
+                    }
+                    Locale::Chinese => "由 SAI 开源维护 · MIT 许可 · SSH/SFTP 与超算并行存储挂载工具",
                 })
                 .size(12)
                 .style(theme::text_secondary),
@@ -438,7 +450,7 @@ fn general_section<'a>(
             .spacing(2)
             .width(Fill),
             button(match locale {
-                Locale::English => "Check now",
+                Locale::English => "Check updates",
                 Locale::Chinese => "检查更新",
             })
             .padding([6, 12])
@@ -448,7 +460,7 @@ fn general_section<'a>(
                     .then_some(Message::CheckForUpdates),
             ),
         ]
-        .spacing(10)
+        .spacing(12)
         .align_y(Center),
     ]
     .spacing(8);
@@ -552,12 +564,12 @@ fn general_section<'a>(
             Locale::English => "General",
             Locale::Chinese => "常规",
         }),
-        container(main_group).width(Fill).style(theme::card),
-        container(startup_card).width(Fill).style(theme::card),
         container(update_col)
             .padding([14, 16])
             .width(Fill)
             .style(theme::card),
+        container(main_group).width(Fill).style(theme::card),
+        container(startup_card).width(Fill).style(theme::card),
     ]
     .spacing(12);
 

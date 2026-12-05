@@ -1,19 +1,21 @@
-//! Embedded monochrome 1.5px-stroke SVG icon set.
+//! Embedded monochrome 1.5px-stroke SVG icon set and official SAI brand marks.
 //!
-//! Original geometric 20x20 SVG paths authored for SSH MountMate under the
-//! repository MIT license. Uses explicit named black strokes/fills inside each
-//! inline SVG so `iced::widget::svg` tinting (`svg::Style { color: Some(...) }`)
-//! cleanly recolors icons across light, dark, disabled, and danger states with
-//! zero external asset I/O.
+//! Control icons use original geometric 20x20 SVG paths authored for SSH
+//! MountMate under the repository MIT license, with explicit named black
+//! strokes/fills so `iced::widget::svg` tinting (`svg::Style { color: Some(...) }`)
+//! cleanly recolors icons across light, dark, disabled, and danger states.
+//! Brand marks reuse the repository's official SAI MountMate vector artwork.
 
 use iced::widget::svg;
 use iced::{Color, ContentFit, Element, Length, Theme};
 
 use super::theme::tokens;
 
+const SAI_MOUNTMATE_LOGO_SVG: &[u8] = include_bytes!("sai-mountmate-logo.svg");
+const SAI_MARK_SVG: &[u8] = include_bytes!("sai-mark.svg");
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Icon {
-    StorageArray,
     ServerStack,
     FolderOpen,
     Eject,
@@ -58,8 +60,7 @@ pub(crate) enum IconTone {
 
 impl Icon {
     #[cfg(test)]
-    const ALL: [Self; 28] = [
-        Self::StorageArray,
+    const ALL: [Self; 27] = [
         Self::ServerStack,
         Self::FolderOpen,
         Self::Eject,
@@ -91,7 +92,6 @@ impl Icon {
 
     const fn svg_bytes(self) -> &'static [u8] {
         match self {
-            Self::StorageArray => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none" stroke="black" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2.8" y="3" width="14.4" height="4.2" rx="1.2"/><rect x="2.8" y="8.9" width="14.4" height="4.2" rx="1.2"/><path d="M5.5 16.5h9M10 13.1v3.4"/><circle cx="5.6" cy="5.1" r="0.8" fill="black" stroke="none"/><circle cx="5.6" cy="11" r="0.8" fill="black" stroke="none"/><path d="M12.2 5.1h2.4M12.2 11h2.4"/></svg>"#,
             Self::ServerStack => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none" stroke="black" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3.5" width="14" height="5" rx="1.5"/><rect x="3" y="11.5" width="14" height="5" rx="1.5"/><circle cx="6" cy="6" r="0.85" fill="black" stroke="none"/><circle cx="6" cy="14" r="0.85" fill="black" stroke="none"/></svg>"#,
             Self::FolderOpen => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none" stroke="black" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6.5A1.5 1.5 0 0 1 4.5 5h3.3l1.7 1.7h6A1.5 1.5 0 0 1 17 8.2v6.3A1.5 1.5 0 0 1 15.5 16h-11A1.5 1.5 0 0 1 3 14.5v-8Z"/></svg>"#,
             Self::Eject => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none" stroke="black" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M10 4.5 4.8 11h10.4L10 4.5Z"/><path d="M4.8 14.5h10.4"/></svg>"#,
@@ -152,6 +152,22 @@ pub(crate) fn icon<'a, M: 'a>(kind: Icon, size: f32, tone: IconTone) -> Element<
         .into()
 }
 
+pub(crate) fn sai_mountmate_logo<'a, M: 'a>(size: f32) -> Element<'a, M> {
+    svg(svg::Handle::from_memory(SAI_MOUNTMATE_LOGO_SVG))
+        .width(Length::Fixed(size))
+        .height(Length::Fixed(size))
+        .content_fit(ContentFit::Contain)
+        .into()
+}
+
+pub(crate) fn sai_mark<'a, M: 'a>(size: f32) -> Element<'a, M> {
+    svg(svg::Handle::from_memory(SAI_MARK_SVG))
+        .width(Length::Fixed(size))
+        .height(Length::Fixed(size))
+        .content_fit(ContentFit::Contain)
+        .into()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -180,5 +196,16 @@ mod tests {
             tone_color(&light, IconTone::Danger),
             tone_color(&light, IconTone::Primary)
         );
+    }
+
+    #[test]
+    fn brand_svgs_are_self_contained_vectors() {
+        for bytes in [SAI_MOUNTMATE_LOGO_SVG, SAI_MARK_SVG] {
+            let svg_str = std::str::from_utf8(bytes).expect("valid utf-8 brand svg");
+            assert!(svg_str.starts_with("<svg "));
+            assert!(svg_str.ends_with("</svg>"));
+            assert!(!svg_str.contains("<image"));
+            assert!(!svg_str.contains("data:"));
+        }
     }
 }

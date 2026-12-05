@@ -73,9 +73,16 @@ pub(crate) fn font_medium() -> Font {
     }
 }
 
+pub(crate) fn font_mono_semibold() -> Font {
+    Font {
+        weight: font::Weight::Semibold,
+        ..Font::MONOSPACE
+    }
+}
+
 pub(crate) fn accent_swatch_color(accent: AccentColor, dark: bool) -> Color {
     match (accent, dark) {
-        (AccentColor::Blue | AccentColor::Custom, false) => Color::from_rgb8(0, 113, 227),
+        (AccentColor::Blue | AccentColor::Custom, false) => Color::from_rgb8(0, 102, 204),
         (AccentColor::Blue | AccentColor::Custom, true) => Color::from_rgb8(41, 151, 255),
         (AccentColor::Green, false) => Color::from_rgb8(28, 128, 52),
         (AccentColor::Green, true) => Color::from_rgb8(48, 209, 88),
@@ -637,6 +644,67 @@ pub(crate) fn accent_badge(theme: &Theme) -> container::Style {
             width: 0.0,
             radius: 999.0.into(),
         })
+}
+
+pub(crate) fn logo_tile(theme: &Theme, radius: f32) -> container::Style {
+    let t = tokens(theme);
+    let bg = if t.dark {
+        Color::from_rgb8(245, 247, 250)
+    } else {
+        Color::WHITE
+    };
+    container::Style::default()
+        .background(bg)
+        .border(Border {
+            color: t.divider,
+            width: 1.0,
+            radius: radius.into(),
+        })
+}
+
+pub(crate) fn drive_tile(theme: &Theme, mounted: bool, has_error: bool) -> container::Style {
+    let t = tokens(theme);
+    let bg = if has_error {
+        t.danger_soft
+    } else if mounted {
+        t.accent_soft
+    } else {
+        t.subtle
+    };
+    container::Style::default()
+        .background(bg)
+        .border(Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: 10.0.into(),
+        })
+}
+
+pub(crate) fn mount_pill(theme: &Theme) -> container::Style {
+    let t = tokens(theme);
+    container::Style::default()
+        .background(t.subtle)
+        .color(t.ink_secondary)
+        .border(Border {
+            color: t.divider,
+            width: 1.0,
+            radius: 5.0.into(),
+        })
+}
+
+pub(crate) fn soft_limit_tick(theme: &Theme) -> rule::Style {
+    let t = tokens(theme);
+    let color = if t.dark {
+        Color::from_rgba(245.0 / 255.0, 245.0 / 255.0, 247.0 / 255.0, 0.60)
+    } else {
+        Color::from_rgba(29.0 / 255.0, 29.0 / 255.0, 31.0 / 255.0, 0.48)
+    };
+    rule::Style {
+        color,
+        radius: 1.0.into(),
+        fill_mode: rule::FillMode::Full,
+        snap: true,
+    }
 }
 
 // ---------------------------------------------------------------------------

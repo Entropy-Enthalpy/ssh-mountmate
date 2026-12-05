@@ -22,7 +22,7 @@ use crate::transfer_center::{
 };
 use crate::{App, Message, format_bytes, popup_transfer_summary};
 
-/// Plain-language per-mount high-speed transfer summary (no internal engine jargon).
+/// Plain-language per-mount remote write-back summary.
 pub(crate) fn human_transfer_summary(locale: Locale, snapshot: &TransferSnapshot) -> String {
     if snapshot.out_of_space {
         match locale {
@@ -31,23 +31,23 @@ pub(crate) fn human_transfer_summary(locale: Locale, snapshot: &TransferSnapshot
         }
     } else if snapshot.errors > 0 {
         match locale {
-            Locale::English => format!("{} transfer issue(s)", snapshot.errors),
-            Locale::Chinese => format!("{} 个文件直传失败", snapshot.errors),
+            Locale::English => format!("{} write-back issue(s)", snapshot.errors),
+            Locale::Chinese => format!("{} 个文件写回失败", snapshot.errors),
         }
     } else if snapshot.uploading > 0 {
         if snapshot.files.is_empty() {
             match locale {
-                Locale::English => format!("Direct transfer · {} file(s)…", snapshot.uploading),
-                Locale::Chinese => format!("高速直传 · {} 个文件…", snapshot.uploading),
+                Locale::English => format!("Writing back {} file(s)…", snapshot.uploading),
+                Locale::Chinese => format!("正在写回 {} 个文件…", snapshot.uploading),
             }
         } else {
             match locale {
                 Locale::English => format!(
-                    "Direct transfer · {} file(s) · {:.0}%",
+                    "Writing back {} file(s) · {:.0}%",
                     snapshot.uploading, snapshot.percentage
                 ),
                 Locale::Chinese => format!(
-                    "高速直传 · {} 个文件 · {:.0}%",
+                    "正在写回 {} 个文件 · {:.0}%",
                     snapshot.uploading, snapshot.percentage
                 ),
             }
@@ -55,12 +55,12 @@ pub(crate) fn human_transfer_summary(locale: Locale, snapshot: &TransferSnapshot
     } else if snapshot.queued > 0 {
         match locale {
             Locale::English => format!(
-                "{} file(s) waiting to transfer · {}",
+                "{} file(s) queued for write-back · {}",
                 snapshot.queued,
                 format_bytes(snapshot.queued_bytes)
             ),
             Locale::Chinese => format!(
-                "{} 个文件等待直传 · {}",
+                "{} 个文件等待写回 · {}",
                 snapshot.queued,
                 format_bytes(snapshot.queued_bytes)
             ),
@@ -95,9 +95,9 @@ pub(crate) fn center_view(app: &App) -> Element<'_, Message> {
     } else if totals.out_of_space {
         match locale {
             Locale::English => {
-                "Local cache is full. Free disk space to resume direct transfers.".into()
+                "Local cache is full. Free disk space to resume remote write-back.".into()
             }
-            Locale::Chinese => "本地缓存空间不足，请清理磁盘空间后继续直传。".into(),
+            Locale::Chinese => "本地缓存空间不足，请清理磁盘空间后继续写回远端。".into(),
         }
     } else if totals.errors > 0 {
         match locale {
@@ -107,7 +107,7 @@ pub(crate) fn center_view(app: &App) -> Element<'_, Message> {
                 mounted.len()
             ),
             Locale::Chinese => format!(
-                "{} 个文件直传异常，涉及 {} 个已挂载目录",
+                "{} 个文件写回异常，涉及 {} 个已挂载目录",
                 totals.errors,
                 mounted.len()
             ),
@@ -115,29 +115,29 @@ pub(crate) fn center_view(app: &App) -> Element<'_, Message> {
     } else if unavailable > 0 && totals.pending_files > 0 {
         match locale {
             Locale::English => format!(
-                "Direct transfer · {} file(s) · status unavailable for {} target(s)",
+                "Writing back {} file(s) · status unavailable for {} target(s)",
                 totals.pending_files, unavailable
             ),
             Locale::Chinese => format!(
-                "高速直传 · {} 个文件 · {} 个挂载目录暂无法读取状态",
+                "正在写回 {} 个文件 · {} 个挂载目录暂无法读取状态",
                 totals.pending_files, unavailable
             ),
         }
     } else if unavailable > 0 {
         match locale {
-            Locale::English => format!("Transfer status unavailable for {unavailable} target(s)"),
-            Locale::Chinese => format!("{unavailable} 个挂载目录暂无法读取直传状态"),
+            Locale::English => format!("Write-back status unavailable for {unavailable} target(s)"),
+            Locale::Chinese => format!("{unavailable} 个挂载目录暂无法读取写回状态"),
         }
     } else if totals.pending_files > 0 && totals.progress_available {
         match locale {
             Locale::English => format!(
-                "Direct transfer · {} file(s) · {} of {}",
+                "Writing back {} file(s) · {} of {}",
                 totals.pending_files,
                 format_bytes(totals.transferred_bytes),
                 format_bytes(totals.total_bytes)
             ),
             Locale::Chinese => format!(
-                "高速直传 · {} 个文件 · 已传输 {} / {}",
+                "正在写回 {} 个文件 · 已传 {} / {}",
                 totals.pending_files,
                 format_bytes(totals.transferred_bytes),
                 format_bytes(totals.total_bytes)
@@ -146,10 +146,10 @@ pub(crate) fn center_view(app: &App) -> Element<'_, Message> {
     } else if totals.pending_files > 0 {
         match locale {
             Locale::English => format!(
-                "Direct transfer · {} file(s) in progress…",
+                "Writing back {} file(s) in the background…",
                 totals.pending_files
             ),
-            Locale::Chinese => format!("高速直传 · 正在后台传输 {} 个文件…", totals.pending_files),
+            Locale::Chinese => format!("正在后台写回 {} 个文件…", totals.pending_files),
         }
     } else if totals.unknown_connections > unavailable {
         match locale {
@@ -240,11 +240,11 @@ pub(crate) fn center_view(app: &App) -> Element<'_, Message> {
             .push(
                 text(match locale {
                     Locale::English => format!(
-                        "{} transferring · {} queued · {} failed",
+                        "{} writing back · {} queued · {} failed",
                         totals.uploading, totals.queued, totals.errors
                     ),
                     Locale::Chinese => format!(
-                        "直传中 {} · 排队 {} · 异常 {}",
+                        "写回中 {} · 排队 {} · 异常 {}（全部写回完成后可安全卸载）",
                         totals.uploading, totals.queued, totals.errors
                     ),
                 })
@@ -382,8 +382,8 @@ pub(crate) fn popup_view(app: &App, window: window::Id) -> Element<'_, Message> 
                     .is_some_and(|snapshot| snapshot.queued > 0 && snapshot.uploading == 0)
             }) {
                 match locale {
-                    Locale::English => "Waiting to transfer…".into(),
-                    Locale::Chinese => "等待直传…".into(),
+                    Locale::English => "Waiting to write back…".into(),
+                    Locale::Chinese => "排队等待写回…".into(),
                 }
             } else {
                 locale.text(TextKey::WaitingRemoteConfirmation).into()

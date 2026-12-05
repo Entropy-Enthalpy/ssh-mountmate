@@ -1,12 +1,14 @@
-//! Shared Apple-grade layout and feedback primitives.
+//! Shared Apple-grade layout and feedback primitives aligned with the real
+//! MountMate backend (`CapacityInfo` soft/hard quotas, `TransferTotals`, and
+//! official SAI brand assets).
 
-use iced::widget::{Space, button, column, container, progress_bar, row, rule, text, tooltip};
+use iced::widget::{Space, button, column, container, progress_bar, row, rule, stack, text, tooltip};
 use iced::{Border, Center, Color, Element, Fill, Length, Theme};
 use mountmate_core::capacity::{CapacityInfo, CapacitySource, InodeInfo};
 use mountmate_core::connection::ConnectionSource;
 
 use super::UiMessage;
-use super::svg_icons::{Icon, IconTone, icon};
+use super::svg_icons::{Icon, IconTone, icon, sai_mark, sai_mountmate_logo};
 use super::theme::{self, ProgressTone, tokens};
 use crate::i18n::{Locale, TextKey};
 use crate::transfer_center::TransferTotals;
@@ -43,6 +45,95 @@ pub(crate) fn status_dot<'a, M: 'a>(tone: StatusTone) -> Element<'a, M> {
         .into()
 }
 
+fn corner_status_dot<'a, M: 'a>(tone: StatusTone) -> Element<'a, M> {
+    container(Space::new().width(10).height(10))
+        .style(move |theme: &Theme| {
+            let t = tokens(theme);
+            let color = match tone {
+                StatusTone::Connected => t.success,
+                StatusTone::Busy => t.warning,
+                StatusTone::Idle => t.ink_muted,
+                StatusTone::Error => t.danger,
+            };
+            container::Style::default()
+                .background(color)
+                .border(Border {
+                    color: t.surface,
+                    width: 2.0,
+                    radius: 999.0.into(),
+                })
+        })
+        .into()
+}
+
+/// 18x18 official SAI micro badge for SAI storage section headers and setup cards.
+pub(crate) fn sai_micro_badge<'a, M: 'a>() -> Element<'a, M> {
+    container(sai_mark(13.0))
+        .width(Length::Fixed(18.0))
+        .height(Length::Fixed(18.0))
+        .center_x(Length::Fixed(18.0))
+        .center_y(Length::Fixed(18.0))
+        .style(|t| theme::logo_tile(t, 4.0))
+        .into()
+}
+
+/// 36x36 rounded squircle drive tile with bottom-right status badge dot.
+pub(crate) fn drive_tile_with_dot<'a, M: 'a>(
+    is_sai: bool,
+    fallback_icon: Icon,
+    mounted: bool,
+    has_error: bool,
+    tone: StatusTone,
+) -> Element<'a, M> {
+    let base_tile = if is_sai && !has_error {
+        container(sai_mark(24.0))
+            .width(Length::Fixed(36.0))
+            .height(Length::Fixed(36.0))
+            .center_x(Length::Fixed(36.0))
+            .center_y(Length::Fixed(36.0))
+            .style(|t| theme::logo_tile(t, 10.0))
+    } else {
+        let icon_tone = if has_error {
+            IconTone::Danger
+        } else if mounted {
+            IconTone::Accent
+        } else {
+            IconTone::Secondary
+        };
+        container(icon(fallback_icon, 18.0, icon_tone))
+            .width(Length::Fixed(36.0))
+            .height(Length::Fixed(36.0))
+            .center_x(Length::Fixed(36.0))
+            .center_y(Length::Fixed(36.0))
+            .style(move |t| theme::drive_tile(t, mounted, has_error))
+    };
+
+    let dot_overlay = column![
+        Space::new().height(Fill),
+        row![Space::new().width(Fill), corner_status_dot(tone)],
+    ]
+    .width(Length::Fixed(38.0))
+    .height(Length::Fixed(38.0));
+
+    stack![base_tile, dot_overlay]
+        .width(Length::Fixed(38.0))
+        .height(Length::Fixed(38.0))
+        .into()
+}
+
+/// Crisp monospace drive-letter / mountpoint pill placed beside the row title.
+pub(crate) fn mount_pill<'a, M: 'a>(label: String) -> Element<'a, M> {
+    container(
+        text(label)
+            .size(11)
+            .font(theme::font_mono_semibold())
+            .style(theme::text_secondary),
+    )
+    .padding([2, 6])
+    .style(theme::mount_pill)
+    .into()
+}
+
 pub(crate) fn hairline<'a, M: 'a>() -> Element<'a, M> {
     rule::horizontal(1).style(theme::hairline_rule).into()
 }
@@ -73,25 +164,63 @@ pub(crate) fn top_bar<'a>(
     .into()
 }
 
-/// Compact 3px slim capacity bar + single-line metadata.
-///
-/// Quota disclaimers and soft-limit details are tucked into a small hover info
-/// icon instead of repeating a full sentence under every mounted drive.
+/// Compact inline 96px capacity bar with optional Lustre soft-limit tick.
+fn quota_bar_with_soft_limit<'a>(
+    percentage: f32,
+    soft_percent: Option<f32>,
+    tone: ProgressTone,
+) -> Element<'a, Message> {
+    let percentage = percentage.clamp(0.0, 100.0);
+    let soft_marker = soft_percent
+        .map(|percent| percent.clamp(0.0, 100.0))
+        .filter(|percent| *percent < 100.0)
+        .map(|percent| {
+            let left = (percent * 100.0).round() as u16;
+            let right = 10_000u16.saturating_sub(left);
+            row![
+                Space::new().width(Length::FillPortion(left.max(1))),
+                rule::vertical(1).style(theme::soft_limit_tick),
+                Space::new().width(Length::FillPortion(right.max(1))),
+            ]
+            .width(Length::Fixed(96.0))
+            .height(Length::Fixed(10.0))
+        });
+
+    stack![
+        container(
+            progress_bar(0.0..=100.0, percentage)
+                .girth(Length::Fixed(4.0))
+                .length(Length::Fixed(96.0))
+                .style(move |theme| theme::progress_thin(theme, tone)),
+        )
+        .width(Length::Fixed(96.0))
+        .height(Length::Fixed(10.0))
+        .center_y(Length::Fixed(10.0)),
+        soft_marker,
+    ]
+    .width(Length::Fixed(96.0))
+    .height(Length::Fixed(10.0))
+    .into()
+}
+
+/// Single-line capacity metadata with inline 96px bar, Lustre soft-limit
+/// vertical divider, and hover tooltip for quota snapshot / soft-limit notes.
 pub(crate) fn capacity_strip<'a>(
-    mountpoint_prefix: Option<String>,
+    prefix: Option<String>,
     capacity: Option<&CapacityInfo>,
     checking: bool,
     locale: Locale,
 ) -> Element<'a, Message> {
     let mut parts = Vec::new();
-    if let Some(prefix) = mountpoint_prefix
+    if let Some(prefix) = prefix
         && !prefix.is_empty()
     {
         parts.push(prefix);
     }
 
-    let (percentage, usage_label, info_tip) = if let Some(cap) = capacity {
+    let (percentage, soft_percent, usage_label, info_tip) = if let Some(cap) = capacity {
         let pct = quota_usage_percent(cap.used, cap.total);
+        let soft_pct = cap.soft_limit_percent();
         let label = match locale {
             Locale::English => format!(
                 "{} / {} ({}%)",
@@ -122,9 +251,10 @@ pub(crate) fn capacity_strip<'a>(
             );
         }
         let tip = (!tips.is_empty()).then(|| tips.join("\n"));
-        (Some(pct), label, tip)
+        (Some(pct), soft_pct, label, tip)
     } else if checking {
         (
+            None,
             None,
             match locale {
                 Locale::English => "Checking space…".into(),
@@ -133,20 +263,27 @@ pub(crate) fn capacity_strip<'a>(
             None,
         )
     } else {
-        (None, String::new(), None)
+        (None, None, String::new(), None)
     };
 
     if !usage_label.is_empty() {
         parts.push(usage_label);
     }
 
-    let mut summary_row = row![
-        text(parts.join("  ·  "))
-            .size(12)
-            .style(theme::text_secondary)
-    ]
-    .spacing(6)
-    .align_y(Center);
+    let mut summary_row = row![].spacing(8).align_y(Center);
+    if !parts.is_empty() {
+        summary_row = summary_row.push(
+            text(parts.join("  ·  "))
+                .size(12)
+                .style(theme::text_secondary),
+        );
+    }
+
+    if let Some(pct) = percentage {
+        let tone =
+            progress_tone_for_percent(pct, capacity.is_some_and(CapacityInfo::soft_limit_exceeded));
+        summary_row = summary_row.push(quota_bar_with_soft_limit(pct, soft_percent, tone));
+    }
 
     if let Some(tip) = info_tip {
         summary_row = summary_row.push(tooltip(
@@ -159,16 +296,7 @@ pub(crate) fn capacity_strip<'a>(
         ));
     }
 
-    let mut content = column![summary_row].spacing(5).width(Fill);
-    if let Some(pct) = percentage {
-        let tone =
-            progress_tone_for_percent(pct, capacity.is_some_and(CapacityInfo::soft_limit_exceeded));
-        content = content.push(
-            progress_bar(0.0..=100.0, pct)
-                .girth(Length::Fixed(3.0))
-                .style(move |theme| theme::progress_thin(theme, tone)),
-        );
-    }
+    let mut content = column![summary_row].spacing(4).width(Fill);
     if let Some(inode) = capacity.and_then(|cap| cap.inode.as_ref())
         && (inode.percent >= 80 || inode.soft_limit_exceeded())
     {
@@ -205,8 +333,9 @@ fn inode_warning_strip<'a>(inode: &InodeInfo, locale: Locale) -> Element<'a, Mes
         } else {
             theme::text_secondary
         }),
+        quota_bar_with_soft_limit(pct, inode.soft_limit_percent(), tone),
     ]
-    .spacing(5)
+    .spacing(6)
     .align_y(Center);
     if let Some(tip) = inode_soft_limit_help(inode, locale) {
         header = header.push(tooltip(
@@ -218,15 +347,7 @@ fn inode_warning_strip<'a>(inode: &InodeInfo, locale: Locale) -> Element<'a, Mes
             tooltip::Position::Top,
         ));
     }
-    column![
-        header,
-        progress_bar(0.0..=100.0, pct)
-            .girth(Length::Fixed(3.0))
-            .style(move |theme| theme::progress_thin(theme, tone)),
-    ]
-    .spacing(4)
-    .width(Fill)
-    .into()
+    header.into()
 }
 
 pub(crate) fn progress_tone_for_percent(percent: f32, soft_exceeded: bool) -> ProgressTone {
@@ -239,7 +360,7 @@ pub(crate) fn progress_tone_for_percent(percent: f32, soft_exceeded: bool) -> Pr
     }
 }
 
-/// Floating 44px bottom transfer capsule. Rendered only while transfers are active.
+/// Floating 44px bottom write-back capsule. Rendered only while transfers are active.
 pub(crate) fn transfer_capsule<'a>(
     totals: &TransferTotals,
     speed_bytes_per_sec: u64,
@@ -253,40 +374,40 @@ pub(crate) fn transfer_capsule<'a>(
     let pending_count = totals.pending_files.max(1);
     let status_text = if totals.out_of_space {
         match locale {
-            Locale::English => "Transfer paused · Local cache full".into(),
-            Locale::Chinese => "直传暂停 · 本地缓存空间不足".into(),
+            Locale::English => "Write-back paused · Local cache full".into(),
+            Locale::Chinese => "写回暂停 · 本地缓存空间不足".into(),
         }
     } else if totals.errors > 0 {
         match locale {
-            Locale::English => format!("Transfer issue · {} file(s) failed", totals.errors),
-            Locale::Chinese => format!("直传异常 · {} 个文件未完成", totals.errors),
+            Locale::English => format!("Write-back issue · {} file(s) failed", totals.errors),
+            Locale::Chinese => format!("写回异常 · {} 个文件未完成", totals.errors),
         }
     } else if speed_bytes_per_sec > 0 {
         match locale {
             Locale::English => format!(
-                "Direct transfer · {pending_count} file(s) · {}/s",
+                "Writing back · {pending_count} file(s) · {}/s",
                 format_bytes(speed_bytes_per_sec)
             ),
             Locale::Chinese => format!(
-                "高速直传 · {pending_count} 个文件 · {}/s",
+                "正在写回远端 · {pending_count} 个文件 · {}/s",
                 format_bytes(speed_bytes_per_sec)
             ),
         }
     } else {
         match locale {
-            Locale::English => format!("Direct transfer · {pending_count} file(s)"),
-            Locale::Chinese => format!("高速直传 · {pending_count} 个文件"),
+            Locale::English => format!("Writing back · {pending_count} file(s)"),
+            Locale::Chinese => format!("正在写回远端 · {pending_count} 个文件"),
         }
     };
 
     let progress = progress_bar(0.0..=100.0, totals.percentage as f32)
-        .girth(Length::Fixed(3.0))
-        .length(Length::Fixed(110.0))
+        .girth(Length::Fixed(4.0))
+        .length(Length::Fixed(96.0))
         .style(move |theme| theme::progress_thin(theme, tone));
 
     let expand_label = match locale {
-        Locale::English => "Expand",
-        Locale::Chinese => "展开",
+        Locale::English => "Progress",
+        Locale::Chinese => "查看进度",
     };
 
     let icon_tone = if tone == ProgressTone::Danger {
@@ -324,38 +445,43 @@ pub(crate) fn transfer_capsule<'a>(
     .into()
 }
 
-/// First-run empty state with direct scenario entry points.
+/// First-run empty state featuring the official SAI MountMate brand mark and
+/// balanced entry points for both SAI parallel storage and open-source SSH use.
 pub(crate) fn empty_state<'a>(locale: Locale, can_add: bool) -> Element<'a, Message> {
     let headline = match locale {
-        Locale::English => "Turn HPC parallel storage and remote servers into fast local drives",
-        Locale::Chinese => "把超算并行存储和远程服务器，直接变成你的本地高速磁盘",
+        Locale::English => "Mount SAI parallel storage and SSH servers as local drives",
+        Locale::Chinese => "把 SAI 超算存储与 SSH 服务器，直接变成你的本地磁盘",
     };
     let subtitle = match locale {
         Locale::English => {
-            "Direct compute-node parallel storage with fast local read and write for large datasets."
+            "One-click access to SAI compute-cluster workspaces alongside any Linux or SSH server."
         }
-        Locale::Chinese => "直连计算节点并行存储，海量数据与算例本地直读直写。",
+        Locale::Chinese => "一键挂载 SAI 并行存储工作区，与计算节点共享海量算例与数据，同时完整支持任意 Linux / SSH 服务器。",
     };
     let empty_note = locale.text(TextKey::NoSavedConnections);
-    let storage_cta = match locale {
-        Locale::English => "Connect HPC Storage (One-Click)",
-        Locale::Chinese => "连接超算高速存储（一键登录）",
+    let sai_cta = match locale {
+        Locale::English => "Connect SAI Storage (One-Click)",
+        Locale::Chinese => "连接 SAI 超算存储（一键登录）",
     };
     let custom_cta = match locale {
-        Locale::English => "Add Custom SSH Server",
-        Locale::Chinese => "添加自定义 SSH 服务器",
+        Locale::English => "Add SSH Server",
+        Locale::Chinese => "添加 SSH 服务器",
     };
     let import_cta = match locale {
         Locale::English => "Import from ~/.ssh/config",
-        Locale::Chinese => "从 ~/.ssh/config 导入",
+        Locale::Chinese => "从 ~/.ssh/config 批量导入",
+    };
+    let foot_note = match locale {
+        Locale::English => "Open-source by SAI (MIT) · Mount any SSH server without an account",
+        Locale::Chinese => "由 SAI 开源维护（MIT）· 无需 SAI 账号即可挂载任意 SSH 服务器",
     };
 
-    let emblem = container(icon(Icon::StorageArray, 34.0, IconTone::Accent))
-        .width(Length::Fixed(64.0))
-        .height(Length::Fixed(64.0))
-        .center_x(Length::Fixed(64.0))
-        .center_y(Length::Fixed(64.0))
-        .style(theme::accent_badge);
+    let emblem = container(sai_mountmate_logo(56.0))
+        .width(Length::Fixed(68.0))
+        .height(Length::Fixed(68.0))
+        .center_x(Length::Fixed(68.0))
+        .center_y(Length::Fixed(68.0))
+        .style(|t| theme::logo_tile(t, 16.0));
 
     container(
         column![
@@ -363,21 +489,12 @@ pub(crate) fn empty_state<'a>(locale: Locale, can_add: bool) -> Element<'a, Mess
             Space::new().height(6),
             text(headline).size(20).font(theme::font_semibold()),
             text(subtitle).size(13).style(theme::text_secondary),
-            text(empty_note).size(12).style(theme::text_muted),
             Space::new().height(10),
             row![
                 button(
                     row![
-                        icon(
-                            Icon::StorageArray,
-                            16.0,
-                            if can_add {
-                                IconTone::OnAccent
-                            } else {
-                                IconTone::Disabled
-                            },
-                        ),
-                        text(storage_cta).size(13).font(theme::font_medium()),
+                        sai_micro_badge(),
+                        text(sai_cta).size(13).font(theme::font_medium()),
                     ]
                     .spacing(8)
                     .align_y(Center),
@@ -432,12 +549,16 @@ pub(crate) fn empty_state<'a>(locale: Locale, can_add: bool) -> Element<'a, Mess
             .on_press_maybe(can_add.then_some(Message::Ui(
                 UiMessage::AddConnectionWithSource(ConnectionSource::SshConfigBatch)
             ))),
+            Space::new().height(6),
+            text(format!("{empty_note} · {foot_note}"))
+                .size(11)
+                .style(theme::text_muted),
         ]
         .spacing(10)
         .align_x(Center)
         .max_width(580),
     )
-    .padding([48, 24])
+    .padding([42, 24])
     .width(Fill)
     .center_x(Fill)
     .into()

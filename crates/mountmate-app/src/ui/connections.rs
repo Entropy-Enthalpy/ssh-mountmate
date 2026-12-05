@@ -13,9 +13,10 @@ use mountmate_core::{APP_NAME, ConnectionMethod, ServerConfig};
 
 use super::UiMessage;
 use super::components::{
-    StatusTone, capacity_strip, empty_state, hairline, status_dot, top_bar, transfer_capsule,
+    StatusTone, capacity_strip, drive_tile_with_dot, empty_state, hairline, mount_pill,
+    sai_micro_badge, status_dot, top_bar, transfer_capsule,
 };
-use super::svg_icons::{Icon, IconTone, icon};
+use super::svg_icons::{Icon, IconTone, icon, sai_mountmate_logo};
 use super::theme::{self, ProgressTone};
 use super::transfers::human_transfer_summary;
 use crate::i18n::{Locale, TextKey};
@@ -58,9 +59,17 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
     // -----------------------------------------------------------------------
     // 52px single-row header bar (hard cap: <= 3 visible right actions)
     // -----------------------------------------------------------------------
+    let brand_logo = container(sai_mountmate_logo(22.0))
+        .width(Length::Fixed(28.0))
+        .height(Length::Fixed(28.0))
+        .center_x(Length::Fixed(28.0))
+        .center_y(Length::Fixed(28.0))
+        .style(|t| theme::logo_tile(t, 7.0));
+
     let mut left_header = row![
-        icon(Icon::StorageArray, 18.0, IconTone::Accent),
-        text(APP_NAME).size(16).font(theme::font_semibold()),
+        brand_logo,
+        text(APP_NAME).size(15).font(theme::font_semibold()),
+        text("by SAI").size(11).style(theme::text_muted),
     ]
     .spacing(8)
     .align_y(Center);
@@ -230,34 +239,36 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
             }
             items.into()
         } else {
-            let (hpc_storage, remote_servers): (Vec<_>, Vec<_>) = visible
+            let (sai_storage, ssh_servers): (Vec<_>, Vec<_>) = visible
                 .into_iter()
-                .partition(|server| is_hpc_storage(server));
+                .partition(|server| is_sai_storage(server));
             let mut items = column![].spacing(10).width(Fill);
-            if !hpc_storage.is_empty() {
+            if !sai_storage.is_empty() {
                 items = items.push(storage_section_header(
+                    true,
                     match locale {
-                        Locale::English => "HPC High-Speed Storage",
-                        Locale::Chinese => "超算高速存储",
+                        Locale::English => "SAI Parallel Storage",
+                        Locale::Chinese => "SAI 超算存储",
                     },
-                    hpc_storage.len(),
+                    sai_storage.len(),
                 ));
-                for server in &hpc_storage {
+                for server in &sai_storage {
                     items = items.push(connection_item(app, server, locale));
                 }
             }
-            if !remote_servers.is_empty() {
-                if !hpc_storage.is_empty() {
+            if !ssh_servers.is_empty() {
+                if !sai_storage.is_empty() {
                     items = items.push(Space::new().height(4));
                 }
                 items = items.push(storage_section_header(
+                    false,
                     match locale {
-                        Locale::English => "Remote Servers",
-                        Locale::Chinese => "远程服务器",
+                        Locale::English => "SSH Servers",
+                        Locale::Chinese => "SSH 服务器",
                     },
-                    remote_servers.len(),
+                    ssh_servers.len(),
                 ));
-                for server in &remote_servers {
+                for server in &ssh_servers {
                     items = items.push(connection_item(app, server, locale));
                 }
             }
@@ -367,21 +378,41 @@ fn overlay_popover<'a>(
     .into()
 }
 
-fn is_hpc_storage(server: &ServerConfig) -> bool {
+fn is_sai_storage(server: &ServerConfig) -> bool {
     server.source == ConnectionSource::SaiCluster.as_str()
 }
 
-fn storage_section_header<'a>(title: &'a str, count: usize) -> Element<'a, Message> {
-    row![
-        text(title)
-            .size(12)
-            .font(theme::font_semibold())
-            .style(theme::text_secondary),
-        text(format!("{count}")).size(11).style(theme::text_muted),
-    ]
-    .spacing(6)
-    .align_y(Center)
-    .into()
+fn storage_section_header<'a>(is_sai: bool, title: &'a str, count: usize) -> Element<'a, Message> {
+    let mut header = row![].spacing(7).align_y(Center);
+    if is_sai {
+        header = header.push(sai_micro_badge());
+    }
+    header
+        .push(
+            text(title)
+                .size(12)
+                .font(theme::font_semibold())
+                .style(theme::text_secondary),
+        )
+        .push(text(format!("{count}")).size(11).style(theme::text_muted))
+        .into()
+}
+
+fn directory_display_parts(remote_path: &str) -> (String, Option<String>) {
+    let trimmed = remote_path.trim();
+    if trimmed.is_empty() || trimmed == "~" {
+        return ("~".to_owned(), None);
+    }
+    let clean = trimmed.trim_end_matches('/');
+    if clean.is_empty() {
+        return ("/".to_owned(), None);
+    }
+    if let Some((_, last)) = clean.rsplit_once('/')
+        && !last.is_empty()
+    {
+        return (last.to_owned(), Some(trimmed.to_owned()));
+    }
+    (trimmed.to_owned(), None)
 }
 
 fn top_overflow_popover<'a>(
@@ -869,29 +900,29 @@ fn single_mount_card<'a>(
     let login_startup_available = server.connection_method != ConnectionMethod::Interactive;
     let list_mode = app.connection_list_mode;
 
-    let row_icon = if is_hpc_storage(server) {
-        Icon::StorageArray
-    } else {
-        Icon::ServerStack
-    };
+    let is_sai = is_sai_storage(server);
+    let tile = drive_tile_with_dot(
+        is_sai,
+        Icon::ServerStack,
+        mounted,
+        error.is_some() || unavailable,
+        tone,
+    );
 
     let mut title_row = row![
-        status_dot(tone),
-        icon(
-            row_icon,
-            18.0,
-            if mounted {
-                IconTone::Accent
-            } else {
-                IconTone::Secondary
-            },
-        ),
         text(server.display_name())
-            .size(15)
+            .size(14)
             .font(theme::font_semibold()),
     ]
-    .spacing(8)
+    .spacing(7)
     .align_y(Center);
+
+    if mounted {
+        let mountpoint_label = display_mountpoint(server, app.observed_mountpoint(id), locale);
+        if !mountpoint_label.is_empty() {
+            title_row = title_row.push(mount_pill(mountpoint_label));
+        }
+    }
 
     if auto_mount_at_login && list_mode == ConnectionListMode::Browse {
         title_row = title_row.push(
@@ -934,17 +965,11 @@ fn single_mount_card<'a>(
     let mut details = column![title_row].spacing(5).width(Fill);
 
     if mounted {
-        let mountpoint_label = display_mountpoint(server, app.observed_mountpoint(id), locale);
         let capacity = app.mount_feedback.capacity(id);
         let checking = app.capacity_refreshing
             && capacity.is_none()
             && !app.mount_feedback.capacity_failed(id);
-        details = details.push(capacity_strip(
-            Some(mountpoint_label),
-            capacity,
-            checking,
-            locale,
-        ));
+        details = details.push(capacity_strip(None, capacity, checking, locale));
 
         if app.mount_feedback.transfer_error(id).is_some() {
             details = details.push(
@@ -1004,6 +1029,7 @@ fn single_mount_card<'a>(
                 checkbox(app.selected_connections.contains(id)).on_toggle(move |selected| {
                     Message::BatchSelectionChanged(selection_id.clone(), selected)
                 }),
+                tile,
                 details,
             ]
             .spacing(12)
@@ -1050,6 +1076,7 @@ fn single_mount_card<'a>(
                 checkbox(app.selected_connections.contains(id)).on_toggle(move |selected| {
                     Message::BatchSelectionChanged(selection_id.clone(), selected)
                 }),
+                tile,
                 details,
                 startup_control,
             ]
@@ -1067,6 +1094,7 @@ fn single_mount_card<'a>(
         let can_down = can_move_connection(&app.servers, id, 1) && !app.connection_list_saving;
         return container(
             row![
+                tile,
                 details,
                 button(icon(
                     Icon::ChevronUp,
@@ -1182,11 +1210,7 @@ fn single_mount_card<'a>(
                     .font(theme::font_medium()),
                 )
                 .padding([6, 14])
-                .style(if busy {
-                    theme::button_secondary
-                } else {
-                    theme::button_primary
-                })
+                .style(theme::button_secondary)
                 .on_press_maybe((!busy).then_some(op_msg)),
             );
         } else {
@@ -1220,15 +1244,15 @@ fn single_mount_card<'a>(
             .into()
     };
 
-    let card_content = row![details, right_controls]
-        .spacing(12)
-        .align_y(Center);
-
-    container(card_content)
-        .padding([13, 16])
-        .width(Fill)
-        .style(theme::card)
-        .into()
+    container(
+        row![tile, details, right_controls]
+            .spacing(12)
+            .align_y(Center),
+    )
+    .padding([13, 16])
+    .width(Fill)
+    .style(theme::card)
+    .into()
 }
 
 fn cluster_group_card<'a>(
@@ -1275,25 +1299,26 @@ fn cluster_group_card<'a>(
         Locale::Chinese => format!("已挂载 {mounted}/{total}"),
     };
 
-    let group_icon = if is_hpc_storage(server) {
-        Icon::StorageArray
+    let is_sai = is_sai_storage(server);
+    let group_mark: Element<'_, Message> = if is_sai {
+        sai_micro_badge()
     } else {
-        Icon::ServerStack
-    };
-
-    let mut group_title = row![
-        status_dot(group_tone),
         icon(
-            group_icon,
+            Icon::ServerStack,
             17.0,
             if mounted > 0 {
                 IconTone::Accent
             } else {
                 IconTone::Secondary
             },
-        ),
+        )
+    };
+
+    let mut group_title = row![
+        status_dot(group_tone),
+        group_mark,
         text(server.display_name())
-            .size(15)
+            .size(14)
             .font(theme::font_semibold()),
         container(text(count_badge).size(11).style(theme::text_secondary))
             .padding([2, 8])
@@ -1478,7 +1503,7 @@ fn cluster_group_card<'a>(
         for target in targets {
             card_col = card_col
                 .push(hairline())
-                .push(cluster_directory_row(app, target, locale));
+                .push(cluster_directory_row(app, target, is_sai, locale));
         }
     }
 
@@ -1488,6 +1513,7 @@ fn cluster_group_card<'a>(
 fn cluster_directory_row<'a>(
     app: &'a App,
     target: &'a ServerConfig,
+    is_sai: bool,
     locale: Locale,
 ) -> Element<'a, Message> {
     let id = &target.id;
@@ -1499,35 +1525,33 @@ fn cluster_directory_row<'a>(
     let mounted = status == MountStatus::Mounted && !unavailable;
     let tone = status_tone(status, unavailable, error.is_some());
 
-    let path_label = if target.remote_path.trim().is_empty() {
-        "~".to_owned()
-    } else {
-        target.remote_path.clone()
-    };
+    let (dir_title, full_path_note) = directory_display_parts(&target.remote_path);
+    let tile = drive_tile_with_dot(
+        is_sai && mounted,
+        Icon::FolderOpen,
+        mounted,
+        error.is_some() || unavailable,
+        tone,
+    );
 
-    let mut details = column![
-        row![
-            status_dot(tone),
-            text(path_label).size(14).font(theme::font_medium()),
-        ]
-        .spacing(8)
-        .align_y(Center),
-    ]
-    .spacing(4)
-    .width(Fill);
-
+    let mut title_row = row![text(dir_title).size(14).font(theme::font_semibold())]
+        .spacing(7)
+        .align_y(Center);
     if mounted {
         let mountpoint_label = display_mountpoint(target, app.observed_mountpoint(id), locale);
+        if !mountpoint_label.is_empty() {
+            title_row = title_row.push(mount_pill(mountpoint_label));
+        }
+    }
+
+    let mut details = column![title_row].spacing(4).width(Fill);
+
+    if mounted {
         let capacity = app.mount_feedback.capacity(id);
         let checking = app.capacity_refreshing
             && capacity.is_none()
             && !app.mount_feedback.capacity_failed(id);
-        details = details.push(capacity_strip(
-            Some(mountpoint_label),
-            capacity,
-            checking,
-            locale,
-        ));
+        details = details.push(capacity_strip(full_path_note, capacity, checking, locale));
         if let Some(snapshot) = app
             .mount_feedback
             .snapshot(id)
@@ -1554,6 +1578,11 @@ fn cluster_directory_row<'a>(
             }
         } else if status != MountStatus::Unmounted || unavailable {
             connection_status_label(locale, status, None, unavailable)
+        } else if let Some(full_path) = full_path_note {
+            match locale {
+                Locale::English => format!("{full_path} · Unmounted"),
+                Locale::Chinese => format!("{full_path} · 未挂载"),
+            }
         } else {
             display_mountpoint(target, None, locale)
         };
@@ -1620,14 +1649,21 @@ fn cluster_directory_row<'a>(
             ));
     } else if status == MountStatus::Unmounted && !unavailable && !waiting {
         actions = actions.push(
-            button(text(op_label).size(12).font(theme::font_medium()))
-                .padding([5, 12])
-                .style(if busy {
-                    theme::button_secondary
+            button(
+                text(if busy {
+                    match locale {
+                        Locale::English => "Mounting…".to_owned(),
+                        Locale::Chinese => "挂载中…".to_owned(),
+                    }
                 } else {
-                    theme::button_primary
+                    op_label
                 })
-                .on_press_maybe((!busy).then_some(op_msg)),
+                .size(12)
+                .font(theme::font_medium()),
+            )
+            .padding([5, 12])
+            .style(theme::button_secondary)
+            .on_press_maybe((!busy).then_some(op_msg)),
         );
     } else {
         actions = actions.push(
@@ -1649,8 +1685,8 @@ fn cluster_directory_row<'a>(
         tooltip::Position::Top,
     ));
 
-    container(row![details, actions].spacing(12).align_y(Center))
-        .padding([10, 16])
+    container(row![tile, details, actions].spacing(12).align_y(Center))
+        .padding([11, 16])
         .width(Fill)
         .into()
 }
@@ -1664,10 +1700,10 @@ fn row_overflow_popover<'a>(
     let can_modify = app.can_modify(id);
     let has_terminal = app.interactive_terminals.contains_key(id);
     let show_mount_log = server.mounts.is_empty();
-    let header_icon = if is_hpc_storage(server) {
-        Icon::StorageArray
+    let header_mark: Element<'_, Message> = if is_sai_storage(server) {
+        sai_micro_badge()
     } else {
-        Icon::ServerStack
+        icon(Icon::ServerStack, 15.0, IconTone::Accent)
     };
     let endpoint = if !server.user.is_empty() && !server.host.is_empty() {
         format!("{}@{}:{}", server.user, server.host, server.port)
@@ -1689,12 +1725,7 @@ fn row_overflow_popover<'a>(
     }
 
     let mut menu = column![
-        container(
-            row![icon(header_icon, 15.0, IconTone::Accent), header_text]
-                .spacing(8)
-                .align_y(Center),
-        )
-        .padding([6, 10]),
+        container(row![header_mark, header_text].spacing(8).align_y(Center)).padding([6, 10]),
         hairline(),
         button(
             row![
