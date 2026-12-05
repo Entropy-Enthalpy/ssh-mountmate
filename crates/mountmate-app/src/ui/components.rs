@@ -6,7 +6,7 @@ use mountmate_core::capacity::{CapacityInfo, CapacitySource, InodeInfo};
 use mountmate_core::connection::ConnectionSource;
 
 use super::UiMessage;
-use super::icons::{Icon, IconTone, icon};
+use super::svg_icons::{Icon, IconTone, icon};
 use super::theme::{self, ProgressTone, tokens};
 use crate::i18n::{Locale, TextKey};
 use crate::transfer_center::TransferTotals;
@@ -250,33 +250,32 @@ pub(crate) fn transfer_capsule<'a>(
     } else {
         ProgressTone::Normal
     };
+    let pending_count = totals.pending_files.max(1);
     let status_text = if totals.out_of_space {
         match locale {
-            Locale::English => "Sync paused · Local cache space is full".into(),
-            Locale::Chinese => "同步暂停 · 本地缓存空间不足".into(),
+            Locale::English => "Transfer paused · Local cache full".into(),
+            Locale::Chinese => "直传暂停 · 本地缓存空间不足".into(),
         }
     } else if totals.errors > 0 {
         match locale {
-            Locale::English => format!("Sync attention · {} file(s) failed", totals.errors),
-            Locale::Chinese => format!("同步异常 · {} 个文件未完成", totals.errors),
+            Locale::English => format!("Transfer issue · {} file(s) failed", totals.errors),
+            Locale::Chinese => format!("直传异常 · {} 个文件未完成", totals.errors),
         }
     } else if speed_bytes_per_sec > 0 {
         match locale {
             Locale::English => format!(
-                "Syncing · {} file(s) · {}/s",
-                totals.pending_files.max(1),
+                "Direct transfer · {pending_count} file(s) · {}/s",
                 format_bytes(speed_bytes_per_sec)
             ),
             Locale::Chinese => format!(
-                "同步中 · {} 个文件 · {}/s",
-                totals.pending_files.max(1),
+                "高速直传 · {pending_count} 个文件 · {}/s",
                 format_bytes(speed_bytes_per_sec)
             ),
         }
     } else {
         match locale {
-            Locale::English => format!("Syncing · {} file(s)", totals.pending_files.max(1)),
-            Locale::Chinese => format!("同步中 · {} 个文件", totals.pending_files.max(1)),
+            Locale::English => format!("Direct transfer · {pending_count} file(s)"),
+            Locale::Chinese => format!("高速直传 · {pending_count} 个文件"),
         }
     };
 
@@ -298,7 +297,7 @@ pub(crate) fn transfer_capsule<'a>(
 
     container(
         row![
-            icon(Icon::UploadCloud, 16.0, icon_tone),
+            icon(Icon::DirectTransfer, 16.0, icon_tone),
             text(status_text).size(13).font(theme::font_medium()),
             Space::new().width(Fill),
             progress,
@@ -328,19 +327,19 @@ pub(crate) fn transfer_capsule<'a>(
 /// First-run empty state with direct scenario entry points.
 pub(crate) fn empty_state<'a>(locale: Locale, can_add: bool) -> Element<'a, Message> {
     let headline = match locale {
-        Locale::English => "Turn remote directories into local drives",
-        Locale::Chinese => "把远程目录变成你的本地磁盘",
+        Locale::English => "Turn HPC parallel storage and remote servers into fast local drives",
+        Locale::Chinese => "把超算并行存储和远程服务器，直接变成你的本地高速磁盘",
     };
     let subtitle = match locale {
         Locale::English => {
-            "Open, edit, and sync remote project folders directly in your file manager."
+            "Direct compute-node parallel storage with fast local read and write for large datasets."
         }
-        Locale::Chinese => "在系统文件管理器中像本地文件夹一样直接打开与编辑远程目录。",
+        Locale::Chinese => "直连计算节点并行存储，海量数据与算例本地直读直写。",
     };
     let empty_note = locale.text(TextKey::NoSavedConnections);
-    let cloud_cta = match locale {
-        Locale::English => "Connect Research Cloud Drive (One-Click Sign-In)",
-        Locale::Chinese => "连接科研云盘（一键登录）",
+    let storage_cta = match locale {
+        Locale::English => "Connect HPC Storage (One-Click)",
+        Locale::Chinese => "连接超算高速存储（一键登录）",
     };
     let custom_cta = match locale {
         Locale::English => "Add Custom SSH Server",
@@ -351,7 +350,7 @@ pub(crate) fn empty_state<'a>(locale: Locale, can_add: bool) -> Element<'a, Mess
         Locale::Chinese => "从 ~/.ssh/config 导入",
     };
 
-    let emblem = container(icon(Icon::CloudDrive, 34.0, IconTone::Accent))
+    let emblem = container(icon(Icon::StorageArray, 34.0, IconTone::Accent))
         .width(Length::Fixed(64.0))
         .height(Length::Fixed(64.0))
         .center_x(Length::Fixed(64.0))
@@ -369,8 +368,16 @@ pub(crate) fn empty_state<'a>(locale: Locale, can_add: bool) -> Element<'a, Mess
             row![
                 button(
                     row![
-                        icon(Icon::CloudDrive, 16.0, IconTone::OnAccent),
-                        text(cloud_cta).size(13).font(theme::font_medium()),
+                        icon(
+                            Icon::StorageArray,
+                            16.0,
+                            if can_add {
+                                IconTone::OnAccent
+                            } else {
+                                IconTone::Disabled
+                            },
+                        ),
+                        text(storage_cta).size(13).font(theme::font_medium()),
                     ]
                     .spacing(8)
                     .align_y(Center),
@@ -382,7 +389,15 @@ pub(crate) fn empty_state<'a>(locale: Locale, can_add: bool) -> Element<'a, Mess
                 ))),
                 button(
                     row![
-                        icon(Icon::Plus, 15.0, IconTone::Primary),
+                        icon(
+                            Icon::Plus,
+                            15.0,
+                            if can_add {
+                                IconTone::Primary
+                            } else {
+                                IconTone::Disabled
+                            },
+                        ),
                         text(custom_cta).size(13).font(theme::font_medium()),
                     ]
                     .spacing(7)
@@ -398,7 +413,15 @@ pub(crate) fn empty_state<'a>(locale: Locale, can_add: bool) -> Element<'a, Mess
             .align_y(Center),
             button(
                 row![
-                    icon(Icon::Import, 14.0, IconTone::Secondary),
+                    icon(
+                        Icon::Import,
+                        14.0,
+                        if can_add {
+                            IconTone::Secondary
+                        } else {
+                            IconTone::Disabled
+                        },
+                    ),
                     text(import_cta).size(13),
                 ]
                 .spacing(6)
@@ -412,7 +435,7 @@ pub(crate) fn empty_state<'a>(locale: Locale, can_add: bool) -> Element<'a, Mess
         ]
         .spacing(10)
         .align_x(Center)
-        .max_width(560),
+        .max_width(580),
     )
     .padding([48, 24])
     .width(Fill)

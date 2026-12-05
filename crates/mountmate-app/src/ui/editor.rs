@@ -1,8 +1,8 @@
 //! Scenario-guided Connection Editor with progressive disclosure.
 //!
-//! New connections open directly into 3 clear scenarios (Research Cloud Drive,
-//! Custom SSH/SFTP, Import SSH Config) with only 4 core inputs visible first
-//! and advanced SSH/mount options cleanly folded until needed.
+//! New connections open directly into 3 clear scenarios (HPC High-Speed Storage,
+//! Remote Server SSH/SFTP, Import SSH Config) with only 4 core inputs visible
+//! first and advanced SSH/mount options cleanly folded until needed.
 
 use iced::widget::{
     Space, button, checkbox, column, container, pick_list, row, scrollable, text, text_input,
@@ -17,7 +17,7 @@ use mountmate_core::{AuthMethod, ConnectionMethod};
 
 use super::UiMessage;
 use super::components::{hairline, top_bar};
-use super::icons::{Icon, IconTone, icon};
+use super::svg_icons::{Icon, IconTone, icon};
 use super::theme;
 use crate::connection_editor::{MappingRow, MountpointPreflight, RemotePathChange};
 use crate::i18n::{Locale, TextKey};
@@ -180,7 +180,7 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
     }
 
     // -----------------------------------------------------------------------
-    // Path A: SAI One-Click Cloud Authorization (in progress)
+    // Path A: HPC High-Speed Storage One-Click Authorization (in progress)
     // -----------------------------------------------------------------------
     if draft.source == ConnectionSource::SaiCluster && app.editor.sai.in_progress() {
         let stepper = sai_wizard_stepper(
@@ -244,8 +244,8 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
         )));
     }
 
-    // For a brand-new SAI connection before sign-in finishes, keep raw SSH fields
-    // tucked away so the user focuses solely on the 3-step cloud sign-in flow.
+    // For a brand-new HPC storage connection before sign-in finishes, keep raw
+    // SSH fields tucked away so the user focuses solely on the 3-step guide.
     let sai_pre_auth = draft.source == ConnectionSource::SaiCluster
         && draft.editing_id.is_none()
         && !sai_setup::State::can_choose_directories(draft);
@@ -446,25 +446,27 @@ fn scenario_cards<'a>(
     let mut cards = row![
         card_btn(
             ConnectionSource::SaiCluster,
-            Icon::CloudDrive,
+            Icon::StorageArray,
             match locale {
-                Locale::English => "Research Cloud Drive",
-                Locale::Chinese => "科研云盘（一键授权）",
+                Locale::English => "Connect HPC High-Speed Storage",
+                Locale::Chinese => "连接超算高速存储",
             },
             match locale {
-                Locale::English => "Sign in via browser and pick folders",
-                Locale::Chinese => "浏览器授权登录并勾选目录",
+                Locale::English => {
+                    "Direct compute-node parallel storage for fast local read and write"
+                }
+                Locale::Chinese => "直连计算节点并行存储，海量数据与算例本地直读直写",
             },
         ),
         card_btn(
             ConnectionSource::Manual,
             Icon::ServerStack,
             match locale {
-                Locale::English => "Custom SSH / SFTP",
-                Locale::Chinese => "自定义 SSH / SFTP",
+                Locale::English => "Remote Server (SSH / SFTP)",
+                Locale::Chinese => "远程服务器（SSH / SFTP）",
             },
             match locale {
-                Locale::English => "Connect any SSH server by host & key",
+                Locale::English => "Connect any SSH server by host, user and credentials",
                 Locale::Chinese => "填写主机地址、账号与凭据",
             },
         ),

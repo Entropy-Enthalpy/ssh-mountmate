@@ -1,11 +1,12 @@
 use iced::widget::{Space, column, container, progress_bar, row, text};
 use iced::{Center, Element, Fill, Length};
 use mountmate_core::ServerConfig;
+use mountmate_core::connection::ConnectionSource;
 use mountmate_core::transfer::{TransferFile, TransferSnapshot};
 
 use super::i18n::{Locale, TextKey};
 use super::ui::components::hairline;
-use super::ui::icons::{Icon, IconTone, icon};
+use super::ui::svg_icons::{Icon, IconTone, icon};
 use super::ui::theme::{self, ProgressTone};
 use super::{Message, format_bytes, transfer_is_active, transfer_label};
 
@@ -73,9 +74,14 @@ pub(crate) fn connection_view<'a>(
     error: Option<&'a String>,
     locale: Locale,
 ) -> Element<'a, Message> {
+    let target_icon = if server.source == ConnectionSource::SaiCluster.as_str() {
+        Icon::StorageArray
+    } else {
+        Icon::ServerStack
+    };
     let mut content = column![
         row![
-            icon(Icon::CloudDrive, 16.0, IconTone::Accent),
+            icon(target_icon, 16.0, IconTone::Accent),
             text(server.display_name())
                 .size(15)
                 .font(theme::font_semibold()),
@@ -116,9 +122,9 @@ pub(crate) fn connection_view<'a>(
             content = content.push(
                 text(match locale {
                     Locale::English => {
-                        "Local sync cache is full. Free disk space to continue uploading."
+                        "Local cache is full. Free disk space to continue transfers."
                     }
-                    Locale::Chinese => "本地同步缓存空间不足，请清理磁盘空间后继续上传。",
+                    Locale::Chinese => "本地缓存空间不足，请清理磁盘空间后继续直传。",
                 })
                 .size(12)
                 .style(theme::text_danger),
@@ -127,8 +133,8 @@ pub(crate) fn connection_view<'a>(
         if snapshot.files.is_empty() && transfer_is_active(snapshot) {
             content = content.push(
                 text(match locale {
-                    Locale::English => "Syncing file changes in the background…",
-                    Locale::Chinese => "正在后台同步文件更改…",
+                    Locale::English => "Transferring file changes in the background…",
+                    Locale::Chinese => "正在后台高速直传文件更改…",
                 })
                 .size(12)
                 .style(theme::text_secondary),
@@ -154,8 +160,8 @@ pub(crate) fn connection_view<'a>(
 fn file_view(file: &TransferFile, locale: Locale) -> Element<'_, Message> {
     let state = if file.uploading {
         match locale {
-            Locale::English => "Uploading",
-            Locale::Chinese => "上传中",
+            Locale::English => "Transferring",
+            Locale::Chinese => "高速直传中",
         }
     } else if file.tries > 0 {
         match locale {
@@ -164,24 +170,17 @@ fn file_view(file: &TransferFile, locale: Locale) -> Element<'_, Message> {
         }
     } else {
         match locale {
-            Locale::English => "Waiting",
-            Locale::Chinese => "等待上传",
+            Locale::English => "Queued",
+            Locale::Chinese => "等待直传",
         }
     };
     let amount = if file.size == 0 {
         match locale {
-            Locale::English => format!("{} uploaded", format_bytes(file.bytes)),
-            Locale::Chinese => format!("已上传 {}", format_bytes(file.bytes)),
+            Locale::English => format!("{} transferred", format_bytes(file.bytes)),
+            Locale::Chinese => format!("已传输 {}", format_bytes(file.bytes)),
         }
     } else {
-        match locale {
-            Locale::English => {
-                format!("{} / {}", format_bytes(file.bytes), format_bytes(file.size))
-            }
-            Locale::Chinese => {
-                format!("{} / {}", format_bytes(file.bytes), format_bytes(file.size))
-            }
-        }
+        format!("{} / {}", format_bytes(file.bytes), format_bytes(file.size))
     };
     let activity = if file.uploading {
         let eta = file
@@ -191,8 +190,8 @@ fn file_view(file: &TransferFile, locale: Locale) -> Element<'_, Message> {
         format!("{}/s · {eta}", format_bytes(file.speed.max(0.0) as u64))
     } else {
         match locale {
-            Locale::English => "Waiting for upload slot…".into(),
-            Locale::Chinese => "排队等待上传…".into(),
+            Locale::English => "Waiting for transfer slot…".into(),
+            Locale::Chinese => "排队等待直传…".into(),
         }
     };
     let retries = if file.tries > 0 {

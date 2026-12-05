@@ -1971,6 +1971,10 @@ impl App {
                         self.connection_search.clear();
                     }
                 }
+                ui::UiMessage::ClearConnectionFilters => {
+                    self.connection_search.clear();
+                    self.connection_tag_filter = None;
+                }
                 ui::UiMessage::ToggleRowMenu(id) => {
                     self.ui.top_menu_open = false;
                     if self.ui.expanded_row_menu.as_deref() == Some(id.as_str()) {
@@ -6832,10 +6836,10 @@ impl App {
         })
         .style(|t, s| ui::theme::pick_list_style(t, s, false))
         .width(Length::Fixed(240.0));
-        let close_btn = button(ui::icons::icon(
-            ui::icons::Icon::Close,
+        let close_btn = button(ui::svg_icons::icon(
+            ui::svg_icons::Icon::Close,
             15.0,
-            ui::icons::IconTone::Secondary,
+            ui::svg_icons::IconTone::Secondary,
         ))
         .padding([6, 7])
         .style(ui::theme::button_ghost)
@@ -6874,10 +6878,10 @@ impl App {
 
         let header = ui::components::top_bar(
             row![
-                ui::icons::icon(
-                    ui::icons::Icon::Document,
+                ui::svg_icons::icon(
+                    ui::svg_icons::Icon::Document,
                     16.0,
-                    ui::icons::IconTone::Secondary,
+                    ui::svg_icons::IconTone::Secondary,
                 ),
                 text(format!(
                     "{} · {}",
@@ -6891,10 +6895,14 @@ impl App {
             .align_y(Center),
             row![
                 selector,
-                button(ui::icons::icon(
-                    ui::icons::Icon::Refresh,
+                button(ui::svg_icons::icon(
+                    ui::svg_icons::Icon::Refresh,
                     15.0,
-                    ui::icons::IconTone::Secondary,
+                    if log_view.loading {
+                        ui::svg_icons::IconTone::Disabled
+                    } else {
+                        ui::svg_icons::IconTone::Secondary
+                    },
                 ))
                 .padding([6, 7])
                 .style(ui::theme::button_ghost)
@@ -7949,10 +7957,10 @@ fn validate_upload_transfers(value: &str, locale: Locale) -> Result<u16, String>
 
 fn settings_help<'a>(help: &'a str) -> Element<'a, Message> {
     tooltip(
-        container(ui::icons::icon(
-            ui::icons::Icon::Info,
+        container(ui::svg_icons::icon(
+            ui::svg_icons::Icon::Info,
             13.0,
-            ui::icons::IconTone::Muted,
+            ui::svg_icons::IconTone::Muted,
         ))
         .padding([1, 2]),
         container(text(help).size(12))
@@ -8897,8 +8905,8 @@ fn popup_transfer_summary(
     }
     if totals.out_of_space {
         return match locale {
-            Locale::English => "A local VFS cache is out of space".into(),
-            Locale::Chinese => "本地 VFS 缓存空间不足".into(),
+            Locale::English => "Local cache space is full".into(),
+            Locale::Chinese => "本地缓存空间不足".into(),
         };
     }
     if totals.errors > 0 {

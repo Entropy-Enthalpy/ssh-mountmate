@@ -498,7 +498,7 @@ pub(crate) enum TextKey {
 fn english(key: TextKey) -> &'static str {
     match key {
         TextKey::AddConnection => "Add connection",
-        TextKey::AllCloudSynced => "All mounted connections are cloud synced",
+        TextKey::AllCloudSynced => "All mounted storage is up to date",
         TextKey::Authentication => "Credential type",
         TextKey::AutoMountpoint => "Auto",
         TextKey::Back => "Back",
@@ -507,9 +507,9 @@ fn english(key: TextKey) -> &'static str {
         TextKey::CacheRoot => "Cache root",
         TextKey::Cancel => "Cancel",
         TextKey::CheckUpdatesAutomatically => "Check for updates automatically",
-        TextKey::CheckingCloudState => "Checking cloud state",
+        TextKey::CheckingCloudState => "Checking transfer status",
         TextKey::CheckingTransferState => "Checking transfer state",
-        TextKey::CloudSynced => "Cloud synced",
+        TextKey::CloudSynced => "All files written back",
         TextKey::ConfirmRemove => "Confirm remove",
         TextKey::ConnectionEditorUnavailable => "Connection editor unavailable",
         TextKey::ConnectionGone => "Connection no longer exists",
@@ -553,7 +553,7 @@ fn english(key: TextKey) -> &'static str {
         TextKey::Mount => "Mount",
         TextKey::MountAll => "Mount all",
         TextKey::MountConnectionForTransfers => {
-            "Mount a connection to inspect its cloud transfer state"
+            "Mount a storage directory or server to inspect high-speed transfers"
         }
         TextKey::Mountpoint => "Mountpoint (Auto by default)",
         TextKey::Name => "Name",
@@ -637,7 +637,7 @@ fn english(key: TextKey) -> &'static str {
 fn chinese(key: TextKey) -> &'static str {
     match key {
         TextKey::AddConnection => "添加连接",
-        TextKey::AllCloudSynced => "所有已挂载连接均已同步到云端",
+        TextKey::AllCloudSynced => "所有已挂载目录均已完成写回",
         TextKey::Authentication => "凭据类型",
         TextKey::AutoMountpoint => "自动",
         TextKey::Back => "返回",
@@ -646,9 +646,9 @@ fn chinese(key: TextKey) -> &'static str {
         TextKey::CacheRoot => "缓存目录",
         TextKey::Cancel => "取消",
         TextKey::CheckUpdatesAutomatically => "自动检查更新",
-        TextKey::CheckingCloudState => "正在检查云端状态",
+        TextKey::CheckingCloudState => "正在检查直传状态",
         TextKey::CheckingTransferState => "正在检查传输状态",
-        TextKey::CloudSynced => "云端已同步",
+        TextKey::CloudSynced => "已全部写回",
         TextKey::ConfirmRemove => "确认删除",
         TextKey::ConnectionEditorUnavailable => "连接编辑器不可用",
         TextKey::ConnectionGone => "连接已不存在",
@@ -689,7 +689,7 @@ fn chinese(key: TextKey) -> &'static str {
         TextKey::UploadConcurrency => "同时上传文件数",
         TextKey::Mount => "挂载",
         TextKey::MountAll => "全部挂载",
-        TextKey::MountConnectionForTransfers => "挂载连接后可查看其云端传输状态",
+        TextKey::MountConnectionForTransfers => "挂载高速存储或远程服务器后，可查看直传状态",
         TextKey::Mountpoint => "挂载点（默认自动选择）",
         TextKey::Name => "名称",
         TextKey::NewConnection => "新建连接",

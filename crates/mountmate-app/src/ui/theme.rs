@@ -13,14 +13,14 @@ const LIGHT_SUBTLE: Color = Color::from_rgb(239.0 / 255.0, 239.0 / 255.0, 244.0 
 const LIGHT_SIDEBAR: Color = Color::from_rgb(236.0 / 255.0, 236.0 / 255.0, 240.0 / 255.0);
 const LIGHT_INK_PRIMARY: Color = Color::from_rgb(29.0 / 255.0, 29.0 / 255.0, 31.0 / 255.0);
 const LIGHT_INK_SECONDARY: Color = Color::from_rgb(110.0 / 255.0, 110.0 / 255.0, 115.0 / 255.0);
-const LIGHT_INK_MUTED: Color = Color::from_rgb(134.0 / 255.0, 134.0 / 255.0, 139.0 / 255.0);
+const LIGHT_INK_MUTED: Color = Color::from_rgb(118.0 / 255.0, 118.0 / 255.0, 123.0 / 255.0);
 
 const DARK_SURFACE: Color = Color::from_rgb(28.0 / 255.0, 30.0 / 255.0, 34.0 / 255.0);
 const DARK_SUBTLE: Color = Color::from_rgb(38.0 / 255.0, 41.0 / 255.0, 48.0 / 255.0);
 const DARK_SIDEBAR: Color = Color::from_rgb(24.0 / 255.0, 26.0 / 255.0, 30.0 / 255.0);
 const DARK_INK_PRIMARY: Color = Color::from_rgb(245.0 / 255.0, 245.0 / 255.0, 247.0 / 255.0);
 const DARK_INK_SECONDARY: Color = Color::from_rgb(152.0 / 255.0, 152.0 / 255.0, 157.0 / 255.0);
-const DARK_INK_MUTED: Color = Color::from_rgb(122.0 / 255.0, 122.0 / 255.0, 128.0 / 255.0);
+const DARK_INK_MUTED: Color = Color::from_rgb(138.0 / 255.0, 138.0 / 255.0, 144.0 / 255.0);
 
 const LIGHT_SUCCESS: Color = Color::from_rgb(28.0 / 255.0, 128.0 / 255.0, 52.0 / 255.0);
 const DARK_SUCCESS: Color = Color::from_rgb(48.0 / 255.0, 209.0 / 255.0, 88.0 / 255.0);

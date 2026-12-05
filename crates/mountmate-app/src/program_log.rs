@@ -9,7 +9,7 @@ use iced::{Center, Element, Fill, Task, Theme, clipboard};
 
 use crate::i18n::Locale;
 use crate::ui::components::hairline;
-use crate::ui::icons::{Icon, IconTone, icon};
+use crate::ui::svg_icons::{Icon, IconTone, icon};
 use crate::ui::theme;
 
 const MAX_ENTRIES: usize = 500;

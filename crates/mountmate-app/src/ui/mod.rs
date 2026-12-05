@@ -6,8 +6,8 @@
 pub(crate) mod components;
 pub(crate) mod connections;
 pub(crate) mod editor;
-pub(crate) mod icons;
 pub(crate) mod settings;
+pub(crate) mod svg_icons;
 pub(crate) mod theme;
 pub(crate) mod transfers;
 
@@ -100,6 +100,7 @@ pub(crate) enum UiMessage {
     ToggleTopMenu,
     CloseMenus,
     ToggleSearch,
+    ClearConnectionFilters,
     ToggleRowMenu(String),
     ToggleEditorAdvanced,
     SelectSettingsSection(SettingsSection),

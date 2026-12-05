@@ -1,6 +1,6 @@
 //! Human-readable Transfer Center and 320px floating transfer popup.
 //!
-//! Translates internal sync engine details into plain language so researchers
+//! Translates internal transfer engine details into plain language so users
 //! see filenames, sizes, throughput, ETA, and clear recovery actions.
 
 use std::path::Path;
@@ -13,7 +13,7 @@ use mountmate_core::process::MountStatus;
 use mountmate_core::transfer::TransferSnapshot;
 
 use super::components::{hairline, top_bar};
-use super::icons::{Icon, IconTone, icon};
+use super::svg_icons::{Icon, IconTone, icon};
 use super::theme::{self, ProgressTone};
 use crate::i18n::{Locale, TextKey};
 use crate::mount_feedback::transfer_is_active;
@@ -22,7 +22,7 @@ use crate::transfer_center::{
 };
 use crate::{App, Message, format_bytes, popup_transfer_summary};
 
-/// Plain-language per-drive sync summary (no rclone/VFS jargon).
+/// Plain-language per-mount high-speed transfer summary (no internal engine jargon).
 pub(crate) fn human_transfer_summary(locale: Locale, snapshot: &TransferSnapshot) -> String {
     if snapshot.out_of_space {
         match locale {
@@ -31,23 +31,23 @@ pub(crate) fn human_transfer_summary(locale: Locale, snapshot: &TransferSnapshot
         }
     } else if snapshot.errors > 0 {
         match locale {
-            Locale::English => format!("{} upload issue(s)", snapshot.errors),
-            Locale::Chinese => format!("{} 个文件同步失败", snapshot.errors),
+            Locale::English => format!("{} transfer issue(s)", snapshot.errors),
+            Locale::Chinese => format!("{} 个文件直传失败", snapshot.errors),
         }
     } else if snapshot.uploading > 0 {
         if snapshot.files.is_empty() {
             match locale {
-                Locale::English => format!("Syncing {} file(s)…", snapshot.uploading),
-                Locale::Chinese => format!("正在同步 {} 个文件…", snapshot.uploading),
+                Locale::English => format!("Direct transfer · {} file(s)…", snapshot.uploading),
+                Locale::Chinese => format!("高速直传 · {} 个文件…", snapshot.uploading),
             }
         } else {
             match locale {
                 Locale::English => format!(
-                    "Syncing {} file(s) · {:.0}%",
+                    "Direct transfer · {} file(s) · {:.0}%",
                     snapshot.uploading, snapshot.percentage
                 ),
                 Locale::Chinese => format!(
-                    "正在同步 {} 个文件 · {:.0}%",
+                    "高速直传 · {} 个文件 · {:.0}%",
                     snapshot.uploading, snapshot.percentage
                 ),
             }
@@ -55,12 +55,12 @@ pub(crate) fn human_transfer_summary(locale: Locale, snapshot: &TransferSnapshot
     } else if snapshot.queued > 0 {
         match locale {
             Locale::English => format!(
-                "{} file(s) waiting to upload · {}",
+                "{} file(s) waiting to transfer · {}",
                 snapshot.queued,
                 format_bytes(snapshot.queued_bytes)
             ),
             Locale::Chinese => format!(
-                "{} 个文件等待上传 · {}",
+                "{} 个文件等待直传 · {}",
                 snapshot.queued,
                 format_bytes(snapshot.queued_bytes)
             ),
@@ -95,19 +95,19 @@ pub(crate) fn center_view(app: &App) -> Element<'_, Message> {
     } else if totals.out_of_space {
         match locale {
             Locale::English => {
-                "Local sync cache is full. Free disk space to resume uploads.".into()
+                "Local cache is full. Free disk space to resume direct transfers.".into()
             }
-            Locale::Chinese => "本地同步缓存空间不足，请清理磁盘空间后继续上传。".into(),
+            Locale::Chinese => "本地缓存空间不足，请清理磁盘空间后继续直传。".into(),
         }
     } else if totals.errors > 0 {
         match locale {
             Locale::English => format!(
-                "{} file(s) need attention across {} drive(s)",
+                "{} file(s) need attention across {} mounted target(s)",
                 totals.errors,
                 mounted.len()
             ),
             Locale::Chinese => format!(
-                "{} 个文件上传异常，涉及 {} 个已挂载云盘",
+                "{} 个文件直传异常，涉及 {} 个已挂载目录",
                 totals.errors,
                 mounted.len()
             ),
@@ -115,29 +115,29 @@ pub(crate) fn center_view(app: &App) -> Element<'_, Message> {
     } else if unavailable > 0 && totals.pending_files > 0 {
         match locale {
             Locale::English => format!(
-                "{} file(s) syncing · status unavailable for {} drive(s)",
+                "Direct transfer · {} file(s) · status unavailable for {} target(s)",
                 totals.pending_files, unavailable
             ),
             Locale::Chinese => format!(
-                "{} 个文件同步中 · {} 个云盘暂无法读取状态",
+                "高速直传 · {} 个文件 · {} 个挂载目录暂无法读取状态",
                 totals.pending_files, unavailable
             ),
         }
     } else if unavailable > 0 {
         match locale {
-            Locale::English => format!("Sync status unavailable for {unavailable} drive(s)"),
-            Locale::Chinese => format!("{unavailable} 个云盘暂无法读取同步状态"),
+            Locale::English => format!("Transfer status unavailable for {unavailable} target(s)"),
+            Locale::Chinese => format!("{unavailable} 个挂载目录暂无法读取直传状态"),
         }
     } else if totals.pending_files > 0 && totals.progress_available {
         match locale {
             Locale::English => format!(
-                "Syncing {} file(s) · {} of {}",
+                "Direct transfer · {} file(s) · {} of {}",
                 totals.pending_files,
                 format_bytes(totals.transferred_bytes),
                 format_bytes(totals.total_bytes)
             ),
             Locale::Chinese => format!(
-                "正在同步 {} 个文件 · 已上传 {} / {}",
+                "高速直传 · {} 个文件 · 已传输 {} / {}",
                 totals.pending_files,
                 format_bytes(totals.transferred_bytes),
                 format_bytes(totals.total_bytes)
@@ -145,22 +145,20 @@ pub(crate) fn center_view(app: &App) -> Element<'_, Message> {
         }
     } else if totals.pending_files > 0 {
         match locale {
-            Locale::English => {
-                format!(
-                    "Syncing {} file(s) in the background…",
-                    totals.pending_files
-                )
-            }
-            Locale::Chinese => format!("正在后台同步 {} 个文件…", totals.pending_files),
+            Locale::English => format!(
+                "Direct transfer · {} file(s) in progress…",
+                totals.pending_files
+            ),
+            Locale::Chinese => format!("高速直传 · 正在后台传输 {} 个文件…", totals.pending_files),
         }
     } else if totals.unknown_connections > unavailable {
         match locale {
             Locale::English => format!(
-                "Checking {} mounted drive(s)…",
+                "Checking {} mounted target(s)…",
                 totals.unknown_connections - unavailable
             ),
             Locale::Chinese => format!(
-                "正在检查 {} 个已挂载云盘…",
+                "正在检查 {} 个已挂载目录…",
                 totals.unknown_connections - unavailable
             ),
         }
@@ -212,7 +210,7 @@ pub(crate) fn center_view(app: &App) -> Element<'_, Message> {
                 if totals.errors > 0 || totals.out_of_space {
                     Icon::Alert
                 } else if totals.pending_files > 0 {
-                    Icon::UploadCloud
+                    Icon::DirectTransfer
                 } else {
                     Icon::Check
                 },
@@ -242,11 +240,11 @@ pub(crate) fn center_view(app: &App) -> Element<'_, Message> {
             .push(
                 text(match locale {
                     Locale::English => format!(
-                        "{} uploading · {} waiting · {} failed",
+                        "{} transferring · {} queued · {} failed",
                         totals.uploading, totals.queued, totals.errors
                     ),
                     Locale::Chinese => format!(
-                        "上传中 {} · 等待 {} · 异常 {}",
+                        "直传中 {} · 排队 {} · 异常 {}",
                         totals.uploading, totals.queued, totals.errors
                     ),
                 })
@@ -273,7 +271,7 @@ pub(crate) fn center_view(app: &App) -> Element<'_, Message> {
         connections = connections.push(
             container(
                 column![
-                    icon(Icon::UploadCloud, 28.0, IconTone::Muted),
+                    icon(Icon::DirectTransfer, 28.0, IconTone::Muted),
                     text(locale.text(TextKey::MountConnectionForTransfers))
                         .size(14)
                         .style(theme::text_secondary),
@@ -347,8 +345,8 @@ pub(crate) fn popup_view(app: &App, window: window::Id) -> Element<'_, Message> 
     );
     let summary = if totals.out_of_space {
         match locale {
-            Locale::English => "Local sync cache is full".into(),
-            Locale::Chinese => "本地同步缓存空间不足".into(),
+            Locale::English => "Local cache space is full".into(),
+            Locale::Chinese => "本地缓存空间不足".into(),
         }
     } else {
         popup_transfer_summary(locale, &totals, active.len())
@@ -384,8 +382,8 @@ pub(crate) fn popup_view(app: &App, window: window::Id) -> Element<'_, Message> 
                     .is_some_and(|snapshot| snapshot.queued > 0 && snapshot.uploading == 0)
             }) {
                 match locale {
-                    Locale::English => "Waiting to upload…".into(),
-                    Locale::Chinese => "等待上传…".into(),
+                    Locale::English => "Waiting to transfer…".into(),
+                    Locale::Chinese => "等待直传…".into(),
                 }
             } else {
                 locale.text(TextKey::WaitingRemoteConfirmation).into()
@@ -400,7 +398,7 @@ pub(crate) fn popup_view(app: &App, window: window::Id) -> Element<'_, Message> 
 
     let header = row![
         icon(
-            Icon::UploadCloud,
+            Icon::DirectTransfer,
             16.0,
             if tone == ProgressTone::Danger {
                 IconTone::Danger

@@ -1,5 +1,5 @@
-//! Main connections workspace: single-row 52px header, flat Apple-style drive
-//! rows, multi-mount cluster cards, floating overflow menu, and bottom sync capsule.
+//! Main connections workspace: single-row 52px header, grouped HPC high-speed
+//! storage and remote server rows, floating overflow menus, and direct-transfer capsule.
 
 use iced::widget::{
     Space, button, checkbox, column, container, mouse_area, pick_list, progress_bar, responsive,
@@ -7,6 +7,7 @@ use iced::widget::{
 };
 use iced::{Center, Element, Fill, Length, Padding};
 use mountmate_core::app_command::AppCommand;
+use mountmate_core::connection::ConnectionSource;
 use mountmate_core::process::MountStatus;
 use mountmate_core::{APP_NAME, ConnectionMethod, ServerConfig};
 
@@ -14,7 +15,7 @@ use super::UiMessage;
 use super::components::{
     StatusTone, capacity_strip, empty_state, hairline, status_dot, top_bar, transfer_capsule,
 };
-use super::icons::{Icon, IconTone, icon};
+use super::svg_icons::{Icon, IconTone, icon};
 use super::theme::{self, ProgressTone};
 use super::transfers::human_transfer_summary;
 use crate::i18n::{Locale, TextKey};
@@ -58,7 +59,7 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
     // 52px single-row header bar (hard cap: <= 3 visible right actions)
     // -----------------------------------------------------------------------
     let mut left_header = row![
-        icon(Icon::CloudDrive, 18.0, IconTone::Accent),
+        icon(Icon::StorageArray, 18.0, IconTone::Accent),
         text(APP_NAME).size(16).font(theme::font_semibold()),
     ]
     .spacing(8)
@@ -133,7 +134,15 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
     };
     let add_button = button(
         row![
-            icon(Icon::Plus, 15.0, IconTone::OnAccent),
+            icon(
+                Icon::Plus,
+                15.0,
+                if can_add {
+                    IconTone::OnAccent
+                } else {
+                    IconTone::Disabled
+                },
+            ),
             text(add_label).size(13).font(theme::font_medium()),
         ]
         .spacing(5)
@@ -205,7 +214,7 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
                     })
                     .padding([6, 12])
                     .style(theme::button_secondary)
-                    .on_press(Message::ConnectionSearchChanged(String::new())),
+                    .on_press(Message::Ui(UiMessage::ClearConnectionFilters)),
                 ]
                 .spacing(10)
                 .align_x(Center),
@@ -214,10 +223,43 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
             .width(Fill)
             .center_x(Fill)
             .into()
-        } else {
+        } else if reordering {
             let mut items = column![].spacing(10).width(Fill);
             for server in visible {
                 items = items.push(connection_item(app, server, locale));
+            }
+            items.into()
+        } else {
+            let (hpc_storage, remote_servers): (Vec<_>, Vec<_>) = visible
+                .into_iter()
+                .partition(|server| is_hpc_storage(server));
+            let mut items = column![].spacing(10).width(Fill);
+            if !hpc_storage.is_empty() {
+                items = items.push(storage_section_header(
+                    match locale {
+                        Locale::English => "HPC High-Speed Storage",
+                        Locale::Chinese => "超算高速存储",
+                    },
+                    hpc_storage.len(),
+                ));
+                for server in &hpc_storage {
+                    items = items.push(connection_item(app, server, locale));
+                }
+            }
+            if !remote_servers.is_empty() {
+                if !hpc_storage.is_empty() {
+                    items = items.push(Space::new().height(4));
+                }
+                items = items.push(storage_section_header(
+                    match locale {
+                        Locale::English => "Remote Servers",
+                        Locale::Chinese => "远程服务器",
+                    },
+                    remote_servers.len(),
+                ));
+                for server in &remote_servers {
+                    items = items.push(connection_item(app, server, locale));
+                }
             }
             items.into()
         }
@@ -267,37 +309,79 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
     .height(Fill)
     .style(theme::canvas);
 
+    let active_row_menu_server = app.ui.expanded_row_menu.as_deref().and_then(|id| {
+        if app.pending_delete.as_deref() == Some(id)
+            || app.connection_list_mode != ConnectionListMode::Browse
+        {
+            None
+        } else {
+            app.servers.iter().find(|server| server.id == id)
+        }
+    });
+
     if app.ui.top_menu_open {
         let popover = top_overflow_popover(app, mounted_total, active_transfer_count, locale);
-        stack![
-            main_surface,
-            mouse_area(
-                container(
-                    column![
-                        Space::new().height(Length::Fixed(54.0)),
-                        row![Space::new().width(Fill), popover]
-                            .padding(Padding {
-                                top: 0.0,
-                                right: 16.0,
-                                bottom: 0.0,
-                                left: 16.0,
-                            })
-                            .width(Fill),
-                    ]
-                    .width(Fill)
-                    .height(Fill),
-                )
-                .width(Fill)
-                .height(Fill),
-            )
-            .on_press(Message::Ui(UiMessage::CloseMenus)),
-        ]
-        .width(Fill)
-        .height(Fill)
-        .into()
+        overlay_popover(main_surface.into(), popover, 54.0, 16.0)
+    } else if let Some(server) = active_row_menu_server {
+        // Render per-row overflow menu in the top-level stack so bottom rows
+        // inside the scrollable list are never clipped by the scroll viewport.
+        let popover = row_overflow_popover(app, server, locale);
+        overlay_popover(main_surface.into(), popover, 72.0, 24.0)
     } else {
         main_surface.into()
     }
+}
+
+fn overlay_popover<'a>(
+    base: Element<'a, Message>,
+    popover: Element<'a, Message>,
+    top: f32,
+    right: f32,
+) -> Element<'a, Message> {
+    // Use a 3-layer stack so outside clicks hit the backdrop mouse_area while
+    // clicks inside the opaque popover reach menu buttons without dismissing first.
+    stack![
+        base,
+        mouse_area(container(Space::new()).width(Fill).height(Fill))
+            .on_press(Message::Ui(UiMessage::CloseMenus)),
+        container(
+            column![
+                Space::new().height(Length::Fixed(top)),
+                row![Space::new().width(Fill), popover]
+                    .padding(Padding {
+                        top: 0.0,
+                        right,
+                        bottom: 0.0,
+                        left: 16.0,
+                    })
+                    .width(Fill),
+            ]
+            .width(Fill)
+            .height(Fill),
+        )
+        .width(Fill)
+        .height(Fill),
+    ]
+    .width(Fill)
+    .height(Fill)
+    .into()
+}
+
+fn is_hpc_storage(server: &ServerConfig) -> bool {
+    server.source == ConnectionSource::SaiCluster.as_str()
+}
+
+fn storage_section_header<'a>(title: &'a str, count: usize) -> Element<'a, Message> {
+    row![
+        text(title)
+            .size(12)
+            .font(theme::font_semibold())
+            .style(theme::text_secondary),
+        text(format!("{count}")).size(11).style(theme::text_muted),
+    ]
+    .spacing(6)
+    .align_y(Center)
+    .into()
 }
 
 fn top_overflow_popover<'a>(
@@ -310,7 +394,9 @@ fn top_overflow_popover<'a>(
     let busy_saving = app.connection_list_saving;
 
     let menu_btn = |kind: Icon, label: String, msg: Option<Message>, danger: bool| {
-        let tone = if danger {
+        let tone = if msg.is_none() {
+            IconTone::Disabled
+        } else if danger {
             IconTone::Danger
         } else {
             IconTone::Secondary
@@ -360,7 +446,7 @@ fn top_overflow_popover<'a>(
             false,
         ),
         menu_btn(
-            Icon::UploadCloud,
+            Icon::DirectTransfer,
             transfers_label,
             (!reordering).then_some(Message::OpenTransfers),
             false,
@@ -783,10 +869,16 @@ fn single_mount_card<'a>(
     let login_startup_available = server.connection_method != ConnectionMethod::Interactive;
     let list_mode = app.connection_list_mode;
 
+    let row_icon = if is_hpc_storage(server) {
+        Icon::StorageArray
+    } else {
+        Icon::ServerStack
+    };
+
     let mut title_row = row![
         status_dot(tone),
         icon(
-            Icon::CloudDrive,
+            row_icon,
             18.0,
             if mounted {
                 IconTone::Accent
@@ -976,14 +1068,30 @@ fn single_mount_card<'a>(
         return container(
             row![
                 details,
-                button(icon(Icon::ChevronUp, 15.0, IconTone::Secondary))
-                    .padding([6, 8])
-                    .style(theme::button_secondary)
-                    .on_press_maybe(can_up.then_some(Message::MoveConnection(id.clone(), -1))),
-                button(icon(Icon::ChevronDown, 15.0, IconTone::Secondary))
-                    .padding([6, 8])
-                    .style(theme::button_secondary)
-                    .on_press_maybe(can_down.then_some(Message::MoveConnection(id.clone(), 1))),
+                button(icon(
+                    Icon::ChevronUp,
+                    15.0,
+                    if can_up {
+                        IconTone::Secondary
+                    } else {
+                        IconTone::Disabled
+                    },
+                ))
+                .padding([6, 8])
+                .style(theme::button_secondary)
+                .on_press_maybe(can_up.then_some(Message::MoveConnection(id.clone(), -1))),
+                button(icon(
+                    Icon::ChevronDown,
+                    15.0,
+                    if can_down {
+                        IconTone::Secondary
+                    } else {
+                        IconTone::Disabled
+                    },
+                ))
+                .padding([6, 8])
+                .style(theme::button_secondary)
+                .on_press_maybe(can_down.then_some(Message::MoveConnection(id.clone(), 1))),
             ]
             .spacing(6)
             .align_y(Center),
@@ -1021,7 +1129,15 @@ fn single_mount_card<'a>(
                 .push(
                     button(
                         row![
-                            icon(Icon::FolderOpen, 14.0, IconTone::OnAccent),
+                            icon(
+                                Icon::FolderOpen,
+                                14.0,
+                                if busy {
+                                    IconTone::Disabled
+                                } else {
+                                    IconTone::OnAccent
+                                },
+                            ),
                             text(locale.text(TextKey::Open))
                                 .size(13)
                                 .font(theme::font_medium()),
@@ -1034,10 +1150,18 @@ fn single_mount_card<'a>(
                     .on_press_maybe((!busy).then_some(Message::Open(id.clone()))),
                 )
                 .push(tooltip(
-                    button(icon(Icon::Eject, 15.0, IconTone::Secondary))
-                        .padding([7, 8])
-                        .style(theme::button_ghost)
-                        .on_press_maybe((!busy).then_some(op_msg)),
+                    button(icon(
+                        Icon::Eject,
+                        15.0,
+                        if busy {
+                            IconTone::Disabled
+                        } else {
+                            IconTone::Secondary
+                        },
+                    ))
+                    .padding([7, 8])
+                    .style(theme::button_ghost)
+                    .on_press_maybe((!busy).then_some(op_msg)),
                     container(text(op_label).size(12))
                         .padding([5, 8])
                         .style(theme::tooltip_card),
@@ -1096,15 +1220,9 @@ fn single_mount_card<'a>(
             .into()
     };
 
-    let mut card_content = column![row![details, right_controls].spacing(12).align_y(Center)]
-        .spacing(10)
-        .width(Fill);
-
-    if menu_expanded && !confirming_remove {
-        card_content = card_content
-            .push(hairline())
-            .push(row_overflow_strip(app, server, locale, true));
-    }
+    let card_content = row![details, right_controls]
+        .spacing(12)
+        .align_y(Center);
 
     container(card_content)
         .padding([13, 16])
@@ -1157,10 +1275,16 @@ fn cluster_group_card<'a>(
         Locale::Chinese => format!("已挂载 {mounted}/{total}"),
     };
 
+    let group_icon = if is_hpc_storage(server) {
+        Icon::StorageArray
+    } else {
+        Icon::ServerStack
+    };
+
     let mut group_title = row![
         status_dot(group_tone),
         icon(
-            Icon::ServerStack,
+            group_icon,
             17.0,
             if mounted > 0 {
                 IconTone::Accent
@@ -1253,14 +1377,30 @@ fn cluster_group_card<'a>(
             row![
                 group_title,
                 Space::new().width(Fill),
-                button(icon(Icon::ChevronUp, 15.0, IconTone::Secondary))
-                    .padding([6, 8])
-                    .style(theme::button_secondary)
-                    .on_press_maybe(can_up.then_some(Message::MoveConnection(id.clone(), -1))),
-                button(icon(Icon::ChevronDown, 15.0, IconTone::Secondary))
-                    .padding([6, 8])
-                    .style(theme::button_secondary)
-                    .on_press_maybe(can_down.then_some(Message::MoveConnection(id.clone(), 1))),
+                button(icon(
+                    Icon::ChevronUp,
+                    15.0,
+                    if can_up {
+                        IconTone::Secondary
+                    } else {
+                        IconTone::Disabled
+                    },
+                ))
+                .padding([6, 8])
+                .style(theme::button_secondary)
+                .on_press_maybe(can_up.then_some(Message::MoveConnection(id.clone(), -1))),
+                button(icon(
+                    Icon::ChevronDown,
+                    15.0,
+                    if can_down {
+                        IconTone::Secondary
+                    } else {
+                        IconTone::Disabled
+                    },
+                ))
+                .padding([6, 8])
+                .style(theme::button_secondary)
+                .on_press_maybe(can_down.then_some(Message::MoveConnection(id.clone(), 1))),
             ]
             .spacing(6)
             .align_y(Center)
@@ -1333,12 +1473,6 @@ fn cluster_group_card<'a>(
     };
 
     let mut card_col = column![container(group_header).padding([12, 16])].width(Fill);
-
-    if list_mode == ConnectionListMode::Browse && menu_expanded && !confirming_remove {
-        card_col = card_col
-            .push(hairline())
-            .push(container(row_overflow_strip(app, server, locale, false)).padding([8, 16]));
-    }
 
     if list_mode == ConnectionListMode::Browse {
         for target in targets {
@@ -1446,7 +1580,15 @@ fn cluster_directory_row<'a>(
             .push(
                 button(
                     row![
-                        icon(Icon::FolderOpen, 14.0, IconTone::OnAccent),
+                        icon(
+                            Icon::FolderOpen,
+                            14.0,
+                            if busy {
+                                IconTone::Disabled
+                            } else {
+                                IconTone::OnAccent
+                            },
+                        ),
                         text(locale.text(TextKey::Open))
                             .size(12)
                             .font(theme::font_medium()),
@@ -1459,10 +1601,18 @@ fn cluster_directory_row<'a>(
                 .on_press_maybe((!busy).then_some(Message::Open(id.clone()))),
             )
             .push(tooltip(
-                button(icon(Icon::Eject, 14.0, IconTone::Secondary))
-                    .padding([6, 7])
-                    .style(theme::button_ghost)
-                    .on_press_maybe((!busy).then_some(op_msg)),
+                button(icon(
+                    Icon::Eject,
+                    14.0,
+                    if busy {
+                        IconTone::Disabled
+                    } else {
+                        IconTone::Secondary
+                    },
+                ))
+                .padding([6, 7])
+                .style(theme::button_ghost)
+                .on_press_maybe((!busy).then_some(op_msg)),
                 container(text(op_label).size(12))
                     .padding([5, 8])
                     .style(theme::tooltip_card),
@@ -1505,79 +1655,133 @@ fn cluster_directory_row<'a>(
         .into()
 }
 
-fn row_overflow_strip<'a>(
+fn row_overflow_popover<'a>(
     app: &'a App,
     server: &'a ServerConfig,
     locale: Locale,
-    show_mount_log: bool,
 ) -> Element<'a, Message> {
     let id = &server.id;
     let can_modify = app.can_modify(id);
     let has_terminal = app.interactive_terminals.contains_key(id);
+    let show_mount_log = server.mounts.is_empty();
+    let header_icon = if is_hpc_storage(server) {
+        Icon::StorageArray
+    } else {
+        Icon::ServerStack
+    };
+    let endpoint = if !server.user.is_empty() && !server.host.is_empty() {
+        format!("{}@{}:{}", server.user, server.host, server.port)
+    } else if !server.host_alias.is_empty() {
+        server.host_alias.clone()
+    } else {
+        server.host.clone()
+    };
 
-    let mut strip = row![
+    let mut header_text = column![
+        text(server.display_name())
+            .size(13)
+            .font(theme::font_semibold()),
+    ]
+    .spacing(2)
+    .width(Fill);
+    if !endpoint.is_empty() {
+        header_text = header_text.push(text(endpoint).size(11).style(theme::text_muted));
+    }
+
+    let mut menu = column![
+        container(
+            row![icon(header_icon, 15.0, IconTone::Accent), header_text]
+                .spacing(8)
+                .align_y(Center),
+        )
+        .padding([6, 10]),
+        hairline(),
         button(
             row![
-                icon(Icon::Edit, 14.0, IconTone::Secondary),
-                text(locale.text(TextKey::Edit)).size(12),
+                icon(
+                    Icon::Edit,
+                    15.0,
+                    if app.connection_list_saving {
+                        IconTone::Disabled
+                    } else {
+                        IconTone::Secondary
+                    },
+                ),
+                text(locale.text(TextKey::Edit)).size(13),
             ]
-            .spacing(6)
+            .spacing(10)
             .align_y(Center),
         )
-        .padding([5, 10])
-        .style(theme::button_ghost)
+        .padding([7, 10])
+        .width(Fill)
+        .style(theme::button_menu_item)
         .on_press_maybe((!app.connection_list_saving).then_some(Message::Edit(id.clone()))),
     ]
-    .spacing(6)
-    .align_y(Center);
+    .spacing(2);
 
     if has_terminal {
-        strip = strip.push(
+        menu = menu.push(
             button(
                 row![
-                    icon(Icon::Terminal, 14.0, IconTone::Secondary),
-                    text(locale.text(TextKey::OpenInteractiveTerminal)).size(12),
+                    icon(Icon::Terminal, 15.0, IconTone::Secondary),
+                    text(locale.text(TextKey::OpenInteractiveTerminal)).size(13),
                 ]
-                .spacing(6)
+                .spacing(10)
                 .align_y(Center),
             )
-            .padding([5, 10])
-            .style(theme::button_ghost)
+            .padding([7, 10])
+            .width(Fill)
+            .style(theme::button_menu_item)
             .on_press(Message::OpenInteractiveTerminal(id.clone())),
         );
     }
 
     if show_mount_log {
-        strip = strip.push(
+        menu = menu.push(
             button(
                 row![
-                    icon(Icon::Document, 14.0, IconTone::Secondary),
-                    text(locale.text(TextKey::ViewLog)).size(12),
+                    icon(Icon::Document, 15.0, IconTone::Secondary),
+                    text(locale.text(TextKey::ViewLog)).size(13),
                 ]
-                .spacing(6)
+                .spacing(10)
                 .align_y(Center),
             )
-            .padding([5, 10])
-            .style(theme::button_ghost)
+            .padding([7, 10])
+            .width(Fill)
+            .style(theme::button_menu_item)
             .on_press(Message::OpenOperationLog(id.clone())),
         );
     }
 
-    strip = strip.push(Space::new().width(Fill)).push(
+    menu = menu.push(hairline()).push(
         button(
             row![
-                icon(Icon::Trash, 14.0, IconTone::Danger),
-                text(locale.text(TextKey::Remove)).size(12),
+                icon(
+                    Icon::Trash,
+                    15.0,
+                    if can_modify {
+                        IconTone::Danger
+                    } else {
+                        IconTone::Disabled
+                    },
+                ),
+                text(locale.text(TextKey::Remove)).size(13),
             ]
-            .spacing(6)
+            .spacing(10)
             .align_y(Center),
         )
-        .padding([5, 10])
+        .padding([7, 10])
+        .width(Fill)
         .style(theme::button_destructive)
         .on_press_maybe(can_modify.then_some(Message::Remove(id.clone()))),
     );
 
-    strip.into()
+    iced::widget::opaque(
+        container(menu)
+            .padding(6)
+            .width(Length::Fixed(236.0))
+            .style(theme::popover_menu),
+    )
 }
 
 fn operation_error_banner<'a>(

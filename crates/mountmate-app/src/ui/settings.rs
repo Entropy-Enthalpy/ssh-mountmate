@@ -12,7 +12,7 @@ use mountmate_core::{
 };
 
 use super::components::{StatusTone, hairline, status_dot, top_bar, vertical_hairline};
-use super::icons::{Icon, IconTone, icon};
+use super::svg_icons::{Icon, IconTone, icon};
 use super::theme::{self, ProgressTone};
 use super::{CachePreset, SettingsSection, UiMessage};
 use crate::i18n::{LanguagePreference as Language, Locale, TextKey};
@@ -351,8 +351,10 @@ fn general_section<'a>(
             })
             .size(14),
             text(match locale {
-                Locale::English => "Choose which connections mount automatically on sign-in.",
-                Locale::Chinese => "选择登录桌面后自动挂载的云盘。",
+                Locale::English => {
+                    "Choose which storage directories and servers mount automatically on sign-in."
+                }
+                Locale::Chinese => "选择登录桌面后自动挂载的存储目录与服务器。",
             })
             .size(12)
             .style(theme::text_secondary),
@@ -828,7 +830,7 @@ fn theme_preview_card<'a>(
 }
 
 // ---------------------------------------------------------------------------
-// 3. Transfers & Cache (3 intuitive presets + collapsible custom VFS knobs)
+// 3. Transfers & Cache (3 intuitive presets + collapsible custom tuning knobs)
 // ---------------------------------------------------------------------------
 
 fn transfers_cache_section<'a>(
@@ -924,7 +926,7 @@ fn transfers_cache_section<'a>(
                 }
             } else {
                 match locale {
-                    Locale::English => "VFS timing & limits",
+                    Locale::English => "Cache mode, write-back & buffer",
                     Locale::Chinese => "缓存模式、写回与缓冲",
                 }
             })
