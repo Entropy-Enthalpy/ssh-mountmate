@@ -58,9 +58,13 @@ fn snapshot(synced: bool) -> TransferSnapshot {
     }
 }
 
-fn observe(app: &mut App, result: Result<TransferSnapshot, String>) {
-    let request = app.mount_feedback.start_read(ID);
+fn observe_target(app: &mut App, id: &str, result: Result<TransferSnapshot, String>) {
+    let request = app.mount_feedback.start_read(id);
     drop(app.update(Message::TransfersLoaded(vec![(request, result)])));
+}
+
+fn observe(app: &mut App, result: Result<TransferSnapshot, String>) {
+    observe_target(app, ID, result);
 }
 
 fn synced_twice(app: &mut App) {
@@ -532,4 +536,71 @@ async fn reorder_preserves_original_order_on_reentry_and_mode_switch() {
     assert_eq!(app.connection_list_mode, ConnectionListMode::Batch);
     assert_eq!(order(&app), ["a", "b", "c"]);
     assert!(app.reorder_original.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn transfer_overview_never_reports_all_synced_when_another_mount_status_is_unreadable() {
+    const SECOND_ID: &str = "unreadable-mount";
+
+    let (mut app, _temp) = fixture();
+    let locale = app.locale();
+    app.servers.push(ServerConfig {
+        id: SECOND_ID.into(),
+        name: "Second connection".into(),
+        host: "second.invalid".into(),
+        user: "audit".into(),
+        ..ServerConfig::default()
+    });
+    app.refresh_mount_targets();
+
+    // Target A is confirmed synced after two consecutive idle polls.
+    synced_twice(&mut app);
+
+    // Target B was actively writing back, then its mount status probe failed.
+    app.mount_observations
+        .insert(SECOND_ID.into(), Ok((MountStatus::Mounted, None)));
+    observe_target(&mut app, SECOND_ID, Ok(snapshot(false)));
+    app.mount_observations
+        .insert(SECOND_ID.into(), Err("probe failed".into()));
+
+    assert_eq!(app.pending_transfer_counts(), (0, 1));
+    let overview = ui::transfers::mount_transfer_overview(&app);
+    assert_eq!(overview.mounted_count, 2);
+    assert_eq!(overview.confirmed_synced_count, 1);
+    assert_eq!(overview.unavailable_count, 1);
+    assert!(!overview.all_confirmed_synced());
+    assert!(overview.should_show_capsule());
+    assert_eq!(overview.badge_count(), 1);
+    assert_ne!(
+        ui::transfers::center_overview_summary(&overview, locale),
+        locale.text(TextKey::AllCloudSynced)
+    );
+
+    // Even if Target B previously confirmed synced, an unreadable mount status stays unknown.
+    app.mount_observations
+        .insert(SECOND_ID.into(), Ok((MountStatus::Mounted, None)));
+    observe_target(&mut app, SECOND_ID, Ok(snapshot(true)));
+    observe_target(&mut app, SECOND_ID, Ok(snapshot(true)));
+    assert!(ui::transfers::mount_transfer_overview(&app).all_confirmed_synced());
+
+    app.mount_observations
+        .insert(SECOND_ID.into(), Err("probe failed".into()));
+    let stale_unreadable = ui::transfers::mount_transfer_overview(&app);
+    assert_eq!(stale_unreadable.unavailable_count, 1);
+    assert!(!stale_unreadable.all_confirmed_synced());
+    assert_ne!(
+        ui::transfers::center_overview_summary(&stale_unreadable, locale),
+        locale.text(TextKey::AllCloudSynced)
+    );
+
+    // Recovering Target B's mount status restores confirmed all-synced summary.
+    app.mount_observations
+        .insert(SECOND_ID.into(), Ok((MountStatus::Mounted, None)));
+    let recovered = ui::transfers::mount_transfer_overview(&app);
+    assert!(recovered.all_confirmed_synced());
+    assert!(!recovered.should_show_capsule());
+    assert_eq!(
+        ui::transfers::center_overview_summary(&recovered, locale),
+        locale.text(TextKey::AllCloudSynced)
+    );
 }

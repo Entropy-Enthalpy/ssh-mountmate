@@ -39,7 +39,9 @@ pub(crate) struct MountTransferOverview {
 
 impl MountTransferOverview {
     pub(crate) fn all_confirmed_synced(&self) -> bool {
-        self.mounted_count > 0 && self.confirmed_synced_count == self.mounted_count
+        self.mounted_count > 0
+            && self.unavailable_count == 0
+            && self.confirmed_synced_count == self.mounted_count
     }
 
     pub(crate) fn should_show_capsule(&self) -> bool {
@@ -57,30 +59,43 @@ impl MountTransferOverview {
     }
 }
 
+fn is_transfer_overview_target(app: &App, id: &str) -> bool {
+    app.mount_status(id) == Some(MountStatus::Mounted) || app.mount_status_unavailable(id)
+}
+
+fn effective_writeback_state<'a>(app: &'a App, id: &str) -> WritebackState<'a> {
+    if let Some(Err(error)) = app.mount_observations.get(id) {
+        WritebackState::Unavailable(error.as_str())
+    } else {
+        app.mount_feedback.writeback_state(id)
+    }
+}
+
 /// Single source of truth for write-back status across main cards, bottom
 /// capsule, Transfer Center, and floating popup. Aligned with backend
-/// two-consecutive-idle-poll unmount confirmation (`MountFeedbacks::synced`).
+/// two-consecutive-idle-poll unmount confirmation (`MountFeedbacks::synced`)
+/// and quit guard (`App::pending_transfer_counts`).
 pub(crate) fn mount_transfer_overview(app: &App) -> MountTransferOverview {
-    let mounted: Vec<_> = app
+    let tracked_mounts: Vec<_> = app
         .mount_targets
         .iter()
-        .filter(|server| app.mount_status(&server.id) == Some(MountStatus::Mounted))
+        .filter(|server| is_transfer_overview_target(app, &server.id))
         .collect();
     let mut overview = MountTransferOverview {
-        mounted_count: mounted.len(),
-        totals: transfer_totals(
-            mounted
-                .iter()
-                .map(|server| app.mount_feedback.snapshot(&server.id)),
-        ),
+        mounted_count: tracked_mounts.len(),
+        totals: transfer_totals(tracked_mounts.iter().map(|server| {
+            app.mount_feedback
+                .snapshot(&server.id)
+                .filter(|_| !app.mount_status_unavailable(&server.id))
+        })),
         ..MountTransferOverview::default()
     };
 
-    for server in mounted {
+    for server in tracked_mounts {
         let id = &server.id;
         let tracked = app.notification_tracker.observed_active.contains(id)
             || app.pending_unmount_after_sync.contains(id);
-        match app.mount_feedback.writeback_state(id) {
+        match effective_writeback_state(app, id) {
             WritebackState::Unavailable(_) => overview.unavailable_count += 1,
             WritebackState::Active(snapshot) => {
                 overview.active_count += 1;
@@ -263,8 +278,10 @@ pub(crate) fn center_overview_summary(overview: &MountTransferOverview, locale: 
                 overview.awaiting_confirmation_count
             ),
         }
-    } else {
+    } else if overview.all_confirmed_synced() {
         locale.text(TextKey::AllCloudSynced).to_owned()
+    } else {
+        locale.text(TextKey::TransferStateUnavailable).to_owned()
     }
 }
 
@@ -273,7 +290,7 @@ pub(crate) fn center_view(app: &App) -> Element<'_, Message> {
     let mounted: Vec<_> = app
         .mount_targets
         .iter()
-        .filter(|server| app.mount_status(&server.id) == Some(MountStatus::Mounted))
+        .filter(|server| is_transfer_overview_target(app, &server.id))
         .collect();
     let has_mounted = !mounted.is_empty();
     let overview = mount_transfer_overview(app);
@@ -380,7 +397,7 @@ pub(crate) fn center_view(app: &App) -> Element<'_, Message> {
     for server in mounted {
         connections = connections.push(transfer_connection_view(
             server,
-            app.mount_feedback.writeback_state(&server.id),
+            effective_writeback_state(app, &server.id),
             locale,
         ));
     }
@@ -463,11 +480,9 @@ pub(crate) fn popup_view(app: &App, window: window::Id) -> Element<'_, Message> 
         .mount_targets
         .iter()
         .filter(|server| {
+            let state = effective_writeback_state(app, &server.id);
             app.mount_status(&server.id) == Some(MountStatus::Mounted)
-                && matches!(
-                    app.mount_feedback.writeback_state(&server.id),
-                    WritebackState::Active(_)
-                )
+                && matches!(state, WritebackState::Active(_))
         })
         .collect();
     let tracked: Vec<_> = app
@@ -475,24 +490,23 @@ pub(crate) fn popup_view(app: &App, window: window::Id) -> Element<'_, Message> 
         .iter()
         .filter(|server| {
             let id = &server.id;
-            app.mount_status(id) == Some(MountStatus::Mounted)
-                && !matches!(
-                    app.mount_feedback.writeback_state(id),
-                    WritebackState::ConfirmedSynced(_)
-                )
-                && (matches!(
-                    app.mount_feedback.writeback_state(id),
-                    WritebackState::Active(_) | WritebackState::Unavailable(_)
-                ) || app.mount_feedback.has_transfer_error(id)
+            let state = effective_writeback_state(app, id);
+            let tracked_state = matches!(
+                state,
+                WritebackState::Active(_) | WritebackState::Unavailable(_)
+            );
+            is_transfer_overview_target(app, id)
+                && !matches!(state, WritebackState::ConfirmedSynced(_))
+                && (tracked_state
+                    || app.mount_feedback.has_transfer_error(id)
                     || app.notification_tracker.observed_active.contains(id)
                     || app.pending_unmount_after_sync.contains(id))
         })
         .collect();
     let has_read_error = tracked.iter().any(|server| {
-        matches!(
-            app.mount_feedback.writeback_state(&server.id),
-            WritebackState::Unavailable(_)
-        ) || app.mount_feedback.has_transfer_error(&server.id)
+        let state = effective_writeback_state(app, &server.id);
+        matches!(state, WritebackState::Unavailable(_))
+            || app.mount_feedback.has_transfer_error(&server.id)
     });
     let totals = transfer_totals(
         active
@@ -661,7 +675,7 @@ pub(crate) fn popup_view(app: &App, window: window::Id) -> Element<'_, Message> 
         for server in tracked {
             details = details.push(transfer_connection_view(
                 server,
-                app.mount_feedback.writeback_state(&server.id),
+                effective_writeback_state(app, &server.id),
                 locale,
             ));
         }
