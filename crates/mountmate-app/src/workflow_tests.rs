@@ -338,3 +338,199 @@ async fn shared_path_editing_preserves_names_and_only_locks_the_active_mapping()
     assert_eq!(draft.remote_path, "/active");
     assert_eq!(draft.mounts[0].remote_path, format!("/{suffix}"));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn writeback_confirmation_aligns_with_two_poll_unmount_safety() {
+    let (mut app, _temp) = fixture();
+    let locale = app.locale();
+
+    observe(&mut app, Ok(snapshot(false)));
+    let active = ui::transfers::mount_transfer_overview(&app);
+    assert_eq!(active.active_count, 1);
+    assert!(active.should_show_capsule());
+    assert!(!active.all_confirmed_synced());
+
+    // A single empty idle poll must stay in awaiting-confirmation state, never synced.
+    observe(&mut app, Ok(snapshot(true)));
+    assert_eq!(
+        app.mount_feedback.writeback_state(ID),
+        mount_feedback::WritebackState::AwaitingConfirmation
+    );
+    let after_one = ui::transfers::mount_transfer_overview(&app);
+    assert!(!after_one.all_confirmed_synced());
+    assert_eq!(after_one.awaiting_confirmation_count, 1);
+    assert!(after_one.should_show_capsule());
+    assert_ne!(
+        ui::transfers::center_overview_summary(&after_one, locale),
+        locale.text(TextKey::AllCloudSynced)
+    );
+    assert_eq!(
+        ui::transfers::human_transfer_summary(locale, &snapshot(true), false),
+        locale.text(TextKey::WaitingRemoteConfirmation)
+    );
+
+    // A transient read failure breaks consecutive evidence and keeps capsule visible.
+    observe(&mut app, Err("synthetic timeout".into()));
+    assert_eq!(
+        app.mount_feedback.writeback_state(ID),
+        mount_feedback::WritebackState::Checking
+    );
+    assert!(app.mount_feedback.has_transfer_error(ID));
+    let transient = ui::transfers::mount_transfer_overview(&app);
+    assert_eq!(transient.transient_error_count, 1);
+    assert!(transient.should_show_capsule());
+    assert!(!transient.all_confirmed_synced());
+    assert_ne!(
+        ui::transfers::center_overview_summary(&transient, locale),
+        locale.text(TextKey::AllCloudSynced)
+    );
+
+    // Three consecutive read failures transition into persistent Unavailable state.
+    observe(&mut app, Err("synthetic timeout".into()));
+    observe(&mut app, Err("synthetic timeout".into()));
+    assert!(matches!(
+        app.mount_feedback.writeback_state(ID),
+        mount_feedback::WritebackState::Unavailable(_)
+    ));
+    let unavailable = ui::transfers::mount_transfer_overview(&app);
+    assert_eq!(unavailable.unavailable_count, 1);
+    assert!(unavailable.should_show_capsule());
+    assert!(!unavailable.all_confirmed_synced());
+
+    // Recovery still requires two consecutive successful idle polls.
+    observe(&mut app, Ok(snapshot(true)));
+    assert_eq!(
+        app.mount_feedback.writeback_state(ID),
+        mount_feedback::WritebackState::AwaitingConfirmation
+    );
+    assert!(!ui::transfers::mount_transfer_overview(&app).all_confirmed_synced());
+
+    observe(&mut app, Ok(snapshot(true)));
+    assert!(matches!(
+        app.mount_feedback.writeback_state(ID),
+        mount_feedback::WritebackState::ConfirmedSynced(_)
+    ));
+    let confirmed = ui::transfers::mount_transfer_overview(&app);
+    assert!(confirmed.all_confirmed_synced());
+    assert!(!confirmed.should_show_capsule());
+    assert_eq!(
+        ui::transfers::center_overview_summary(&confirmed, locale),
+        locale.text(TextKey::AllCloudSynced)
+    );
+    assert_eq!(
+        ui::transfers::human_transfer_summary(locale, &snapshot(true), true),
+        locale.text(TextKey::CloudSynced)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn new_connection_can_switch_between_batch_and_single_ssh_host_modes() {
+    let (mut app, _temp) = fixture();
+    drop(app.update(Message::AddConnection));
+    drop(app.update(Message::ConnectionSourceChanged(
+        ConnectionSource::SshConfigBatch,
+    )));
+    assert_eq!(
+        app.editor.draft.as_ref().map(|draft| draft.source),
+        Some(ConnectionSource::SshConfigBatch)
+    );
+
+    drop(app.update(Message::ConnectionSourceChanged(
+        ConnectionSource::SshConfig,
+    )));
+    let draft = app.editor.draft.as_ref().unwrap();
+    assert!(draft.editing_id.is_none());
+    assert_eq!(draft.source, ConnectionSource::SshConfig);
+    assert_eq!(draft.batch_import_source, BatchImportSource::SshConfig);
+    assert_eq!(draft.connection_method, ConnectionMethod::Openssh);
+    assert!(!draft.ssh_config_path.trim().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ssh_import_validation_warnings_appear_inline_while_log_stays_collapsed() {
+    let (mut app, _temp) = fixture();
+    let locale = app.locale();
+    assert!(app.program_log.collapsed);
+
+    drop(app.update(Message::AddConnection));
+    drop(app.update(Message::ConnectionSourceChanged(
+        ConnectionSource::SshConfigBatch,
+    )));
+    app.editor.import_loading = false;
+    drop(app.update(Message::ConnectionFieldChanged(
+        ConnectionField::SshConfigPath,
+        String::new(),
+    )));
+    drop(app.update(Message::LoadSshConfig));
+    assert!(app.program_log.collapsed);
+    assert_eq!(
+        app.editor.notice.as_deref(),
+        Some(locale.text(TextKey::SshConfigPathRequired))
+    );
+
+    drop(app.update(Message::SaveConnection));
+    assert!(app.program_log.collapsed);
+    assert_eq!(
+        app.editor.notice.as_deref(),
+        Some(locale.text(TextKey::LoadSshBeforeImport))
+    );
+
+    drop(app.update(Message::ConnectionFieldChanged(
+        ConnectionField::SshConfigPath,
+        "/tmp/demo-ssh-config".into(),
+    )));
+    assert!(app.editor.notice.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reorder_preserves_original_order_on_reentry_and_mode_switch() {
+    let (mut app, _temp) = fixture();
+    app.servers = ["a", "b", "c"]
+        .into_iter()
+        .map(|id| ServerConfig {
+            id: id.into(),
+            name: id.into(),
+            host: format!("{id}.invalid"),
+            user: "audit".into(),
+            ..ServerConfig::default()
+        })
+        .collect();
+    app.refresh_mount_targets();
+
+    let order = |app: &App| -> Vec<String> {
+        app.servers.iter().map(|server| server.id.clone()).collect()
+    };
+
+    drop(app.update(Message::ConnectionSortMenuChanged(
+        ConnectionSortMenuAction::AdjustSavedOrder,
+    )));
+    assert_eq!(app.connection_list_mode, ConnectionListMode::Reorder);
+    drop(app.update(Message::MoveConnection("c".into(), -1)));
+    assert_eq!(order(&app), ["a", "c", "b"]);
+
+    // Clicking "Adjust order" again must not overwrite the pre-reorder snapshot.
+    drop(app.update(Message::ConnectionSortMenuChanged(
+        ConnectionSortMenuAction::AdjustSavedOrder,
+    )));
+    assert_eq!(order(&app), ["a", "c", "b"]);
+    assert_eq!(
+        app.reorder_original.as_deref(),
+        Some(&["a".to_owned(), "b".to_owned(), "c".to_owned()][..])
+    );
+    drop(app.update(Message::CancelConnectionOrder));
+    assert_eq!(app.connection_list_mode, ConnectionListMode::Browse);
+    assert_eq!(order(&app), ["a", "b", "c"]);
+
+    // Switching directly to Batch or Tags restores the unsaved order cleanly.
+    drop(app.update(Message::ConnectionListModeChanged(
+        ConnectionListMode::Reorder,
+    )));
+    drop(app.update(Message::MoveConnection("c".into(), -1)));
+    assert_eq!(order(&app), ["a", "c", "b"]);
+    drop(app.update(Message::ConnectionListModeChanged(
+        ConnectionListMode::Batch,
+    )));
+    assert_eq!(app.connection_list_mode, ConnectionListMode::Batch);
+    assert_eq!(order(&app), ["a", "b", "c"]);
+    assert!(app.reorder_original.is_none());
+}

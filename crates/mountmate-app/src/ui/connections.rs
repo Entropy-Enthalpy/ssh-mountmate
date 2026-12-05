@@ -18,10 +18,9 @@ use super::components::{
 };
 use super::svg_icons::{Icon, IconTone, icon, sai_mountmate_logo};
 use super::theme::{self, ProgressTone};
-use super::transfers::human_transfer_summary;
+use super::transfers::{human_transfer_summary, mount_transfer_overview};
 use crate::i18n::{Locale, TextKey};
-use crate::mount_feedback::transfer_is_active;
-use crate::transfer_center::totals as transfer_totals;
+use crate::mount_feedback::WritebackState;
 use crate::{
     App, ConnectionListMode, ConnectionOperationError, ConnectionSort, ConnectionSortMenuAction,
     Message, MountErrorAction, MountOperation, can_move_connection, connection_status_label,
@@ -43,18 +42,8 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
         })
         .count();
 
-    let active_targets: Vec<_> = app
-        .mount_targets
-        .iter()
-        .filter(|server| {
-            app.mount_status(&server.id) == Some(MountStatus::Mounted)
-                && app
-                    .mount_feedback
-                    .snapshot(&server.id)
-                    .is_some_and(transfer_is_active)
-        })
-        .collect();
-    let active_transfer_count = active_targets.len();
+    let transfer_overview = mount_transfer_overview(app);
+    let transfer_badge_count = transfer_overview.badge_count();
 
     // -----------------------------------------------------------------------
     // 52px single-row header bar (hard cap: <= 3 visible right actions)
@@ -287,22 +276,10 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
     );
 
     // -----------------------------------------------------------------------
-    // Floating 44px bottom transfer capsule (ZERO height when idle)
+    // Floating 44px bottom write-back capsule (ZERO height when confirmed idle)
     // -----------------------------------------------------------------------
-    if active_transfer_count > 0 {
-        let totals = transfer_totals(
-            active_targets
-                .iter()
-                .map(|server| app.mount_feedback.snapshot(&server.id)),
-        );
-        let speed: u64 = active_targets
-            .iter()
-            .filter_map(|server| app.mount_feedback.snapshot(&server.id))
-            .flat_map(|snap| snap.files.iter())
-            .filter(|file| file.uploading)
-            .map(|file| file.speed.max(0.0) as u64)
-            .sum();
-        workspace = workspace.push(transfer_capsule(&totals, speed, locale));
+    if transfer_overview.should_show_capsule() {
+        workspace = workspace.push(transfer_capsule(&transfer_overview, locale));
     }
 
     let main_surface = container(
@@ -331,7 +308,7 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
     });
 
     if app.ui.top_menu_open {
-        let popover = top_overflow_popover(app, mounted_total, active_transfer_count, locale);
+        let popover = top_overflow_popover(app, mounted_total, transfer_badge_count, locale);
         overlay_popover(main_surface.into(), popover, 54.0, 16.0)
     } else if let Some(server) = active_row_menu_server {
         // Render per-row overflow menu in the top-level stack so bottom rows
@@ -499,8 +476,8 @@ fn top_overflow_popover<'a>(
                 Locale::Chinese => "批量管理",
             }
             .into(),
-            (!busy_saving).then_some(Message::ConnectionListModeChanged(
-                ConnectionListMode::Batch
+            (!busy_saving && !reordering).then_some(Message::ConnectionListModeChanged(
+                ConnectionListMode::Batch,
             )),
             false,
         ),
@@ -511,7 +488,8 @@ fn top_overflow_popover<'a>(
                 Locale::Chinese => "标签管理",
             }
             .into(),
-            (!busy_saving).then_some(Message::ConnectionListModeChanged(ConnectionListMode::Tags)),
+            (!busy_saving && !reordering)
+                .then_some(Message::ConnectionListModeChanged(ConnectionListMode::Tags)),
             false,
         ),
         menu_btn(
@@ -521,9 +499,9 @@ fn top_overflow_popover<'a>(
                 Locale::Chinese => "调整顺序",
             }
             .into(),
-            (!busy_saving && app.servers.len() > 1).then_some(Message::ConnectionSortMenuChanged(
-                ConnectionSortMenuAction::AdjustSavedOrder,
-            )),
+            (!busy_saving && !reordering && app.servers.len() > 1).then_some(
+                Message::ConnectionSortMenuChanged(ConnectionSortMenuAction::AdjustSavedOrder),
+            ),
             false,
         ),
     ]
@@ -971,33 +949,65 @@ fn single_mount_card<'a>(
             && !app.mount_feedback.capacity_failed(id);
         details = details.push(capacity_strip(None, capacity, checking, locale));
 
-        if app.mount_feedback.transfer_error(id).is_some() {
-            details = details.push(
-                text(locale.text(TextKey::TransferStateUnavailable))
+        let tracked = app.notification_tracker.observed_active.contains(id)
+            || app.pending_unmount_after_sync.contains(id);
+        match app.mount_feedback.writeback_state(id) {
+            WritebackState::Unavailable(_) => {
+                details = details.push(
+                    text(locale.text(TextKey::TransferStateUnavailable))
+                        .size(12)
+                        .style(theme::text_danger),
+                );
+            }
+            WritebackState::Active(snapshot) => {
+                let sync_tone = if snapshot.errors > 0 || snapshot.out_of_space {
+                    ProgressTone::Danger
+                } else {
+                    ProgressTone::Normal
+                };
+                details = details.push(
+                    column![
+                        text(human_transfer_summary(locale, snapshot, false))
+                            .size(12)
+                            .style(if sync_tone == ProgressTone::Danger {
+                                theme::text_danger
+                            } else {
+                                theme::text_accent
+                            }),
+                        progress_bar(0.0..=100.0, snapshot.percentage as f32)
+                            .girth(Length::Fixed(3.0))
+                            .style(move |t| theme::progress_thin(t, sync_tone)),
+                    ]
+                    .spacing(4),
+                );
+            }
+            WritebackState::AwaitingConfirmation if tracked => {
+                details = details.push(
+                    text(locale.text(TextKey::WaitingRemoteConfirmation))
+                        .size(12)
+                        .style(theme::text_secondary),
+                );
+            }
+            WritebackState::Checking if app.mount_feedback.has_transfer_error(id) => {
+                details = details.push(
+                    text(match locale {
+                        Locale::English => "Rechecking remote write-back status…",
+                        Locale::Chinese => "写回状态读取异常，正在重试确认…",
+                    })
                     .size(12)
                     .style(theme::text_danger),
-            );
-        } else if let Some(snapshot) = app
-            .mount_feedback
-            .snapshot(id)
-            .filter(|snapshot| transfer_is_active(snapshot))
-        {
-            let sync_tone = if snapshot.errors > 0 || snapshot.out_of_space {
-                ProgressTone::Danger
-            } else {
-                ProgressTone::Normal
-            };
-            details = details.push(
-                column![
-                    text(human_transfer_summary(locale, snapshot))
+                );
+            }
+            WritebackState::Checking if tracked => {
+                details = details.push(
+                    text(locale.text(TextKey::CheckingCloudState))
                         .size(12)
-                        .style(theme::text_accent),
-                    progress_bar(0.0..=100.0, snapshot.percentage as f32)
-                        .girth(Length::Fixed(3.0))
-                        .style(move |t| theme::progress_thin(t, sync_tone)),
-                ]
-                .spacing(4),
-            );
+                        .style(theme::text_secondary),
+                );
+            }
+            WritebackState::AwaitingConfirmation
+            | WritebackState::Checking
+            | WritebackState::ConfirmedSynced(_) => {}
         }
     } else {
         let subtitle = if busy {
@@ -1552,23 +1562,54 @@ fn cluster_directory_row<'a>(
             && capacity.is_none()
             && !app.mount_feedback.capacity_failed(id);
         details = details.push(capacity_strip(full_path_note, capacity, checking, locale));
-        if let Some(snapshot) = app
-            .mount_feedback
-            .snapshot(id)
-            .filter(|snapshot| transfer_is_active(snapshot))
-        {
-            details = details.push(
-                text(human_transfer_summary(locale, snapshot))
-                    .size(12)
-                    .style(theme::text_accent),
-            );
-        }
-        if app.mount_feedback.transfer_error(id).is_some() {
-            details = details.push(
-                text(locale.text(TextKey::TransferStateUnavailable))
+        let tracked = app.notification_tracker.observed_active.contains(id)
+            || app.pending_unmount_after_sync.contains(id);
+        match app.mount_feedback.writeback_state(id) {
+            WritebackState::Unavailable(_) => {
+                details = details.push(
+                    text(locale.text(TextKey::TransferStateUnavailable))
+                        .size(12)
+                        .style(theme::text_danger),
+                );
+            }
+            WritebackState::Active(snapshot) => {
+                details = details.push(
+                    text(human_transfer_summary(locale, snapshot, false))
+                        .size(12)
+                        .style(if snapshot.errors > 0 || snapshot.out_of_space {
+                            theme::text_danger
+                        } else {
+                            theme::text_accent
+                        }),
+                );
+            }
+            WritebackState::AwaitingConfirmation if tracked => {
+                details = details.push(
+                    text(locale.text(TextKey::WaitingRemoteConfirmation))
+                        .size(12)
+                        .style(theme::text_secondary),
+                );
+            }
+            WritebackState::Checking if app.mount_feedback.has_transfer_error(id) => {
+                details = details.push(
+                    text(match locale {
+                        Locale::English => "Rechecking remote write-back status…",
+                        Locale::Chinese => "写回状态读取异常，正在重试确认…",
+                    })
                     .size(12)
                     .style(theme::text_danger),
-            );
+                );
+            }
+            WritebackState::Checking if tracked => {
+                details = details.push(
+                    text(locale.text(TextKey::CheckingCloudState))
+                        .size(12)
+                        .style(theme::text_secondary),
+                );
+            }
+            WritebackState::AwaitingConfirmation
+            | WritebackState::Checking
+            | WritebackState::ConfirmedSynced(_) => {}
         }
     } else {
         let state_label = if busy {

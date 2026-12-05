@@ -16,14 +16,113 @@ use super::components::{hairline, top_bar};
 use super::svg_icons::{Icon, IconTone, icon};
 use super::theme::{self, ProgressTone};
 use crate::i18n::{Locale, TextKey};
-use crate::mount_feedback::transfer_is_active;
+use crate::mount_feedback::WritebackState;
 use crate::transfer_center::{
-    connection_view as transfer_connection_view, totals as transfer_totals,
+    TransferTotals, connection_view as transfer_connection_view, totals as transfer_totals,
 };
 use crate::{App, Message, format_bytes, popup_transfer_summary};
 
+#[derive(Debug, Default)]
+pub(crate) struct MountTransferOverview {
+    pub(crate) mounted_count: usize,
+    pub(crate) totals: TransferTotals,
+    pub(crate) active_count: usize,
+    pub(crate) unavailable_count: usize,
+    pub(crate) transient_error_count: usize,
+    pub(crate) awaiting_confirmation_count: usize,
+    pub(crate) checking_count: usize,
+    pub(crate) confirmed_synced_count: usize,
+    pub(crate) tracked_unconfirmed_count: usize,
+    pub(crate) speed_bytes_per_sec: u64,
+}
+
+impl MountTransferOverview {
+    pub(crate) fn all_confirmed_synced(&self) -> bool {
+        self.mounted_count > 0 && self.confirmed_synced_count == self.mounted_count
+    }
+
+    pub(crate) fn should_show_capsule(&self) -> bool {
+        self.active_count > 0
+            || self.unavailable_count > 0
+            || self.transient_error_count > 0
+            || self.tracked_unconfirmed_count > 0
+    }
+
+    pub(crate) fn badge_count(&self) -> usize {
+        self.active_count
+            + self.unavailable_count
+            + self.transient_error_count
+            + self.tracked_unconfirmed_count
+    }
+}
+
+/// Single source of truth for write-back status across main cards, bottom
+/// capsule, Transfer Center, and floating popup. Aligned with backend
+/// two-consecutive-idle-poll unmount confirmation (`MountFeedbacks::synced`).
+pub(crate) fn mount_transfer_overview(app: &App) -> MountTransferOverview {
+    let mounted: Vec<_> = app
+        .mount_targets
+        .iter()
+        .filter(|server| app.mount_status(&server.id) == Some(MountStatus::Mounted))
+        .collect();
+    let mut overview = MountTransferOverview {
+        mounted_count: mounted.len(),
+        totals: transfer_totals(
+            mounted
+                .iter()
+                .map(|server| app.mount_feedback.snapshot(&server.id)),
+        ),
+        ..MountTransferOverview::default()
+    };
+
+    for server in mounted {
+        let id = &server.id;
+        let tracked = app.notification_tracker.observed_active.contains(id)
+            || app.pending_unmount_after_sync.contains(id);
+        match app.mount_feedback.writeback_state(id) {
+            WritebackState::Unavailable(_) => overview.unavailable_count += 1,
+            WritebackState::Active(snapshot) => {
+                overview.active_count += 1;
+                overview.speed_bytes_per_sec = overview.speed_bytes_per_sec.saturating_add(
+                    snapshot
+                        .files
+                        .iter()
+                        .filter(|file| file.uploading)
+                        .map(|file| file.speed.max(0.0) as u64)
+                        .sum::<u64>(),
+                );
+            }
+            WritebackState::AwaitingConfirmation => {
+                overview.awaiting_confirmation_count += 1;
+                if tracked {
+                    overview.tracked_unconfirmed_count += 1;
+                }
+            }
+            WritebackState::ConfirmedSynced(_) => overview.confirmed_synced_count += 1,
+            WritebackState::Checking => {
+                if app.mount_feedback.has_transfer_error(id) {
+                    overview.transient_error_count += 1;
+                } else {
+                    overview.checking_count += 1;
+                    if tracked {
+                        overview.tracked_unconfirmed_count += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    overview
+}
+
 /// Plain-language per-mount remote write-back summary.
-pub(crate) fn human_transfer_summary(locale: Locale, snapshot: &TransferSnapshot) -> String {
+/// Never claims remote write-back is safely confirmed unless `confirmed_synced`
+/// (two consecutive successful idle polls) is true.
+pub(crate) fn human_transfer_summary(
+    locale: Locale,
+    snapshot: &TransferSnapshot,
+    confirmed_synced: bool,
+) -> String {
     if snapshot.out_of_space {
         match locale {
             Locale::English => "Local cache space is full".into(),
@@ -65,32 +164,19 @@ pub(crate) fn human_transfer_summary(locale: Locale, snapshot: &TransferSnapshot
                 format_bytes(snapshot.queued_bytes)
             ),
         }
-    } else if snapshot.synced {
+    } else if confirmed_synced {
         locale.text(TextKey::CloudSynced).into()
+    } else if snapshot.synced {
+        locale.text(TextKey::WaitingRemoteConfirmation).into()
     } else {
         locale.text(TextKey::CheckingCloudState).into()
     }
 }
 
-pub(crate) fn center_view(app: &App) -> Element<'_, Message> {
-    let locale = app.locale();
-    let mounted: Vec<_> = app
-        .mount_targets
-        .iter()
-        .filter(|server| app.mount_status(&server.id) == Some(MountStatus::Mounted))
-        .collect();
-    let has_mounted = !mounted.is_empty();
-    let unavailable = mounted
-        .iter()
-        .filter(|server| app.mount_feedback.transfer_error(&server.id).is_some())
-        .count();
-    let totals = transfer_totals(
-        mounted
-            .iter()
-            .map(|server| app.mount_feedback.snapshot(&server.id)),
-    );
-
-    let summary = if mounted.is_empty() {
+pub(crate) fn center_overview_summary(overview: &MountTransferOverview, locale: Locale) -> String {
+    let totals = &overview.totals;
+    let unavailable = overview.unavailable_count;
+    if overview.mounted_count == 0 {
         locale.text(TextKey::NoMountedConnections).to_owned()
     } else if totals.out_of_space {
         match locale {
@@ -103,13 +189,11 @@ pub(crate) fn center_view(app: &App) -> Element<'_, Message> {
         match locale {
             Locale::English => format!(
                 "{} file(s) need attention across {} mounted target(s)",
-                totals.errors,
-                mounted.len()
+                totals.errors, overview.mounted_count
             ),
             Locale::Chinese => format!(
                 "{} 个文件写回异常，涉及 {} 个已挂载目录",
-                totals.errors,
-                mounted.len()
+                totals.errors, overview.mounted_count
             ),
         }
     } else if unavailable > 0 && totals.pending_files > 0 {
@@ -151,20 +235,49 @@ pub(crate) fn center_view(app: &App) -> Element<'_, Message> {
             ),
             Locale::Chinese => format!("正在后台写回 {} 个文件…", totals.pending_files),
         }
-    } else if totals.unknown_connections > unavailable {
+    } else if overview.transient_error_count > 0 {
         match locale {
             Locale::English => format!(
-                "Checking {} mounted target(s)…",
-                totals.unknown_connections - unavailable
+                "Rechecking write-back status for {} mounted target(s)…",
+                overview.transient_error_count
             ),
             Locale::Chinese => format!(
-                "正在检查 {} 个已挂载目录…",
-                totals.unknown_connections - unavailable
+                "正在重试读取 {} 个挂载目录的写回状态…",
+                overview.transient_error_count
+            ),
+        }
+    } else if overview.checking_count > 0 {
+        match locale {
+            Locale::English => format!("Checking {} mounted target(s)…", overview.checking_count),
+            Locale::Chinese => format!("正在检查 {} 个已挂载目录…", overview.checking_count),
+        }
+    } else if overview.awaiting_confirmation_count > 0 {
+        match locale {
+            Locale::English => format!(
+                "Waiting for remote confirmation on {} target(s)…",
+                overview.awaiting_confirmation_count
+            ),
+            Locale::Chinese => format!(
+                "等待 {} 个已挂载目录完成远端写回确认…",
+                overview.awaiting_confirmation_count
             ),
         }
     } else {
         locale.text(TextKey::AllCloudSynced).to_owned()
-    };
+    }
+}
+
+pub(crate) fn center_view(app: &App) -> Element<'_, Message> {
+    let locale = app.locale();
+    let mounted: Vec<_> = app
+        .mount_targets
+        .iter()
+        .filter(|server| app.mount_status(&server.id) == Some(MountStatus::Mounted))
+        .collect();
+    let has_mounted = !mounted.is_empty();
+    let overview = mount_transfer_overview(app);
+    let totals = &overview.totals;
+    let summary = center_overview_summary(&overview, locale);
 
     let header = top_bar(
         row![
@@ -199,30 +312,29 @@ pub(crate) fn center_view(app: &App) -> Element<'_, Message> {
         ),
     );
 
-    let overall_tone = if totals.errors > 0 || totals.out_of_space {
-        ProgressTone::Danger
-    } else {
-        ProgressTone::Normal
-    };
+    let overall_tone =
+        if totals.errors > 0 || totals.out_of_space || overview.unavailable_count > 0 {
+            ProgressTone::Danger
+        } else if overview.transient_error_count > 0 {
+            ProgressTone::Warning
+        } else {
+            ProgressTone::Normal
+        };
+    let (overview_icon, overview_icon_tone) =
+        if totals.errors > 0 || totals.out_of_space || overview.unavailable_count > 0 {
+            (Icon::Alert, IconTone::Danger)
+        } else if overview.transient_error_count > 0 {
+            (Icon::Alert, IconTone::Warning)
+        } else if totals.pending_files > 0 {
+            (Icon::DirectTransfer, IconTone::Accent)
+        } else if overview.all_confirmed_synced() {
+            (Icon::Check, IconTone::Success)
+        } else {
+            (Icon::DirectTransfer, IconTone::Secondary)
+        };
     let mut overview_col = column![
         row![
-            icon(
-                if totals.errors > 0 || totals.out_of_space {
-                    Icon::Alert
-                } else if totals.pending_files > 0 {
-                    Icon::DirectTransfer
-                } else {
-                    Icon::Check
-                },
-                18.0,
-                if totals.errors > 0 || totals.out_of_space {
-                    IconTone::Danger
-                } else if totals.pending_files > 0 {
-                    IconTone::Accent
-                } else {
-                    IconTone::Success
-                },
-            ),
+            icon(overview_icon, 18.0, overview_icon_tone),
             text(summary).size(15).font(theme::font_semibold()),
         ]
         .spacing(8)
@@ -231,9 +343,14 @@ pub(crate) fn center_view(app: &App) -> Element<'_, Message> {
     .spacing(8);
 
     if totals.pending_files > 0 || totals.errors > 0 || totals.out_of_space {
+        let bar_percent = if totals.progress_available {
+            totals.percentage as f32
+        } else {
+            0.0
+        };
         overview_col = overview_col
             .push(
-                progress_bar(0.0..=100.0, totals.percentage as f32)
+                progress_bar(0.0..=100.0, bar_percent)
                     .girth(Length::Fixed(3.0))
                     .style(move |t| theme::progress_thin(t, overall_tone)),
             )
@@ -262,8 +379,7 @@ pub(crate) fn center_view(app: &App) -> Element<'_, Message> {
     for server in mounted {
         connections = connections.push(transfer_connection_view(
             server,
-            app.mount_feedback.snapshot(&server.id),
-            app.mount_feedback.transfer_error(&server.id),
+            app.mount_feedback.writeback_state(&server.id),
             locale,
         ));
     }
@@ -332,12 +448,36 @@ pub(crate) fn popup_view(app: &App, window: window::Id) -> Element<'_, Message> 
         .iter()
         .filter(|server| {
             app.mount_status(&server.id) == Some(MountStatus::Mounted)
-                && app
-                    .mount_feedback
-                    .snapshot(&server.id)
-                    .is_some_and(transfer_is_active)
+                && matches!(
+                    app.mount_feedback.writeback_state(&server.id),
+                    WritebackState::Active(_)
+                )
         })
         .collect();
+    let tracked: Vec<_> = app
+        .mount_targets
+        .iter()
+        .filter(|server| {
+            let id = &server.id;
+            app.mount_status(id) == Some(MountStatus::Mounted)
+                && !matches!(
+                    app.mount_feedback.writeback_state(id),
+                    WritebackState::ConfirmedSynced(_)
+                )
+                && (matches!(
+                    app.mount_feedback.writeback_state(id),
+                    WritebackState::Active(_) | WritebackState::Unavailable(_)
+                ) || app.mount_feedback.has_transfer_error(id)
+                    || app.notification_tracker.observed_active.contains(id)
+                    || app.pending_unmount_after_sync.contains(id))
+        })
+        .collect();
+    let has_read_error = tracked.iter().any(|server| {
+        matches!(
+            app.mount_feedback.writeback_state(&server.id),
+            WritebackState::Unavailable(_)
+        ) || app.mount_feedback.has_transfer_error(&server.id)
+    });
     let totals = transfer_totals(
         active
             .iter()
@@ -348,8 +488,15 @@ pub(crate) fn popup_view(app: &App, window: window::Id) -> Element<'_, Message> 
             Locale::English => "Local cache space is full".into(),
             Locale::Chinese => "本地缓存空间不足".into(),
         }
+    } else if active.is_empty() && has_read_error {
+        locale.text(TextKey::TransferStateUnavailable).into()
     } else {
         popup_transfer_summary(locale, &totals, active.len())
+    };
+    let bar_percent = if !active.is_empty() && totals.progress_available {
+        totals.percentage as f32
+    } else {
+        0.0
     };
 
     let current_file = active
@@ -376,7 +523,12 @@ pub(crate) fn popup_view(app: &App, window: window::Id) -> Element<'_, Message> 
                 })
         })
         .unwrap_or_else(|| {
-            if active.iter().any(|server| {
+            if active.is_empty() && has_read_error {
+                match locale {
+                    Locale::English => "Rechecking remote write-back status…".into(),
+                    Locale::Chinese => "写回状态读取异常，正在重试确认…".into(),
+                }
+            } else if active.iter().any(|server| {
                 app.mount_feedback
                     .snapshot(&server.id)
                     .is_some_and(|snapshot| snapshot.queued > 0 && snapshot.uploading == 0)
@@ -390,7 +542,8 @@ pub(crate) fn popup_view(app: &App, window: window::Id) -> Element<'_, Message> 
             }
         });
 
-    let tone = if totals.errors > 0 || totals.out_of_space {
+    let tone = if totals.errors > 0 || totals.out_of_space || (active.is_empty() && has_read_error)
+    {
         ProgressTone::Danger
     } else {
         ProgressTone::Normal
@@ -445,7 +598,7 @@ pub(crate) fn popup_view(app: &App, window: window::Id) -> Element<'_, Message> 
     let mut content = column![
         header,
         text(summary).size(13).font(theme::font_medium()),
-        progress_bar(0.0..=100.0, totals.percentage as f32)
+        progress_bar(0.0..=100.0, bar_percent)
             .girth(Length::Fixed(3.0))
             .style(move |t| theme::progress_thin(t, tone)),
         text(current_file).size(12).style(theme::text_secondary),
@@ -454,11 +607,10 @@ pub(crate) fn popup_view(app: &App, window: window::Id) -> Element<'_, Message> 
 
     if app.transfer_popup_expanded {
         let mut details = column![].spacing(8);
-        for server in active {
+        for server in tracked {
             details = details.push(transfer_connection_view(
                 server,
-                app.mount_feedback.snapshot(&server.id),
-                app.mount_feedback.transfer_error(&server.id),
+                app.mount_feedback.writeback_state(&server.id),
                 locale,
             ));
         }

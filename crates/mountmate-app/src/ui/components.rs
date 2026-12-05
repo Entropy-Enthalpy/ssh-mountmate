@@ -12,8 +12,8 @@ use mountmate_core::connection::ConnectionSource;
 use super::UiMessage;
 use super::svg_icons::{Icon, IconTone, icon, sai_mark, sai_mountmate_logo};
 use super::theme::{self, ProgressTone, tokens};
+use super::transfers::MountTransferOverview;
 use crate::i18n::{Locale, TextKey};
-use crate::transfer_center::TransferTotals;
 use crate::{
     Message, capacity_soft_limit_help, format_bytes, inode_soft_limit_help, quota_usage_percent,
 };
@@ -362,18 +362,21 @@ pub(crate) fn progress_tone_for_percent(percent: f32, soft_exceeded: bool) -> Pr
     }
 }
 
-/// Floating 44px bottom write-back capsule. Rendered only while transfers are active.
+/// Floating 44px bottom write-back capsule. Driven by the shared backend
+/// write-back overview so read failures and single-poll unconfirmed states
+/// never vanish or display as completed.
 pub(crate) fn transfer_capsule<'a>(
-    totals: &TransferTotals,
-    speed_bytes_per_sec: u64,
+    overview: &MountTransferOverview,
     locale: Locale,
 ) -> Element<'a, Message> {
-    let tone = if totals.errors > 0 || totals.out_of_space {
+    let totals = &overview.totals;
+    let tone = if totals.errors > 0 || totals.out_of_space || overview.unavailable_count > 0 {
         ProgressTone::Danger
+    } else if overview.transient_error_count > 0 {
+        ProgressTone::Warning
     } else {
         ProgressTone::Normal
     };
-    let pending_count = totals.pending_files.max(1);
     let status_text = if totals.out_of_space {
         match locale {
             Locale::English => "Write-back paused · Local cache full".into(),
@@ -384,25 +387,51 @@ pub(crate) fn transfer_capsule<'a>(
             Locale::English => format!("Write-back issue · {} file(s) failed", totals.errors),
             Locale::Chinese => format!("写回异常 · {} 个文件未完成", totals.errors),
         }
-    } else if speed_bytes_per_sec > 0 {
+    } else if overview.unavailable_count > 0 && overview.active_count == 0 {
         match locale {
             Locale::English => format!(
-                "Writing back · {pending_count} file(s) · {}/s",
-                format_bytes(speed_bytes_per_sec)
+                "Write-back status unavailable · {} target(s)",
+                overview.unavailable_count
             ),
             Locale::Chinese => format!(
-                "正在写回远端 · {pending_count} 个文件 · {}/s",
-                format_bytes(speed_bytes_per_sec)
+                "写回状态暂无法读取 · {} 个目录",
+                overview.unavailable_count
             ),
         }
-    } else {
-        match locale {
-            Locale::English => format!("Writing back · {pending_count} file(s)"),
-            Locale::Chinese => format!("正在写回远端 · {pending_count} 个文件"),
+    } else if overview.active_count > 0 {
+        let pending_count = totals.pending_files.max(1);
+        if overview.speed_bytes_per_sec > 0 {
+            match locale {
+                Locale::English => format!(
+                    "Writing back · {pending_count} file(s) · {}/s",
+                    format_bytes(overview.speed_bytes_per_sec)
+                ),
+                Locale::Chinese => format!(
+                    "正在写回远端 · {pending_count} 个文件 · {}/s",
+                    format_bytes(overview.speed_bytes_per_sec)
+                ),
+            }
+        } else {
+            match locale {
+                Locale::English => format!("Writing back · {pending_count} file(s)"),
+                Locale::Chinese => format!("正在写回远端 · {pending_count} 个文件"),
+            }
         }
+    } else if overview.transient_error_count > 0 {
+        match locale {
+            Locale::English => "Rechecking remote write-back status…".into(),
+            Locale::Chinese => "写回状态读取异常，正在重试确认…".into(),
+        }
+    } else {
+        locale.text(TextKey::WaitingRemoteConfirmation).into()
     };
 
-    let progress = progress_bar(0.0..=100.0, totals.percentage as f32)
+    let bar_percent = if overview.active_count > 0 && totals.progress_available {
+        totals.percentage as f32
+    } else {
+        0.0
+    };
+    let progress = progress_bar(0.0..=100.0, bar_percent)
         .girth(Length::Fixed(4.0))
         .length(Length::Fixed(96.0))
         .style(move |theme| theme::progress_thin(theme, tone));
@@ -412,15 +441,15 @@ pub(crate) fn transfer_capsule<'a>(
         Locale::Chinese => "查看进度",
     };
 
-    let icon_tone = if tone == ProgressTone::Danger {
-        IconTone::Danger
-    } else {
-        IconTone::Accent
+    let (lead_icon, icon_tone) = match tone {
+        ProgressTone::Danger => (Icon::Alert, IconTone::Danger),
+        ProgressTone::Warning => (Icon::Alert, IconTone::Warning),
+        ProgressTone::Normal => (Icon::DirectTransfer, IconTone::Accent),
     };
 
     container(
         row![
-            icon(Icon::DirectTransfer, 16.0, icon_tone),
+            icon(lead_icon, 16.0, icon_tone),
             text(status_text).size(13).font(theme::font_medium()),
             Space::new().width(Fill),
             progress,

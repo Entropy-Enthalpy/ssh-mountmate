@@ -168,15 +168,18 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
             locked,
             locale,
         );
-        return editor_page_shell(
-            header,
-            column![
-                controls.freeze(source_selector),
-                controls.freeze(import_body)
-            ]
-            .spacing(16)
-            .max_width(820),
-        );
+        let mut import_sections = column![controls.freeze(source_selector)]
+            .spacing(14)
+            .max_width(820);
+        if draft.editing_id.is_none() {
+            import_sections = import_sections.push(controls.freeze(ssh_import_mode_switch(
+                draft.source,
+                locale,
+                locked,
+            )));
+        }
+        import_sections = import_sections.push(controls.freeze(import_body));
+        return editor_page_shell(header, import_sections);
     }
 
     // -----------------------------------------------------------------------
@@ -232,8 +235,15 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
             .push(mounted_controls.freeze(app.editor.sai.view(locale).map(Message::SaiSetup)));
     }
 
-    // SSH Config host picker
+    // SSH Config host picker (plus single-host vs batch mode switch on new connections)
     if draft.source == ConnectionSource::SshConfig {
+        if draft.editing_id.is_none() {
+            page_sections = page_sections.push(mounted_controls.freeze(ssh_import_mode_switch(
+                draft.source,
+                locale,
+                locked,
+            )));
+        }
         page_sections = page_sections.push(mounted_controls.freeze(ssh_config_picker_card(
             app,
             draft,
@@ -242,6 +252,8 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
             locked,
             locale,
         )));
+    } else if let Some(notice) = &app.editor.notice {
+        page_sections = page_sections.push(inline_notice_banner(notice));
     }
 
     // For a brand-new HPC storage connection before sign-in finishes, keep raw
@@ -438,7 +450,13 @@ fn scenario_cards<'a>(
         ConnectionSource::SshConfigBatch | ConnectionSource::SshConfig
     );
 
-    let mut cards = row![
+    let import_card_source = if active == ConnectionSource::SshConfig {
+        ConnectionSource::SshConfig
+    } else {
+        ConnectionSource::SshConfigBatch
+    };
+
+    row![
         card_btn(
             ConnectionSource::SaiCluster,
             sai_micro_badge(),
@@ -474,7 +492,7 @@ fn scenario_cards<'a>(
             },
         ),
         card_btn(
-            ConnectionSource::SshConfigBatch,
+            import_card_source,
             icon(
                 Icon::Import,
                 17.0,
@@ -489,28 +507,84 @@ fn scenario_cards<'a>(
                 Locale::Chinese => "导入 SSH 配置",
             },
             match locale {
-                Locale::English => "Preview and batch import from ~/.ssh/config or JSON",
-                Locale::Chinese => "从 ~/.ssh/config 或配置文件预览并批量导入",
+                Locale::English => {
+                    "Link a single SSH host or batch import from ~/.ssh/config or JSON"
+                }
+                Locale::Chinese => "关联单个 SSH Host（可自选挂载点）或从配置批量导入",
             },
         ),
     ]
     .spacing(10)
-    .width(Fill);
+    .width(Fill)
+    .into()
+}
 
-    // Allow switching to single-host linked SSH config when already in SshConfig mode.
-    if active == ConnectionSource::SshConfig {
-        cards = cards.push(card_btn(
-            ConnectionSource::SshConfig,
-            icon(Icon::Document, 17.0, IconTone::Accent),
-            locale.connection_source(ConnectionSource::SshConfig),
-            match locale {
-                Locale::English => "Linked single SSH host",
-                Locale::Chinese => "关联单个 SSH Host",
-            },
-        ));
-    }
+fn ssh_import_mode_switch<'a>(
+    active: ConnectionSource,
+    locale: Locale,
+    locked: bool,
+) -> Element<'a, Message> {
+    let single_selected = active == ConnectionSource::SshConfig;
+    let batch_selected = active == ConnectionSource::SshConfigBatch;
+    container(
+        row![
+            text(match locale {
+                Locale::English => "Import mode",
+                Locale::Chinese => "导入方式",
+            })
+            .size(12)
+            .font(theme::font_medium())
+            .style(theme::text_secondary),
+            button(
+                text(match locale {
+                    Locale::English => "Single SSH Host (custom mountpoint)",
+                    Locale::Chinese => "关联单个 SSH Host（可配置挂载点）",
+                })
+                .size(12)
+                .font(theme::font_medium()),
+            )
+            .padding([6, 12])
+            .style(move |t, s| theme::button_pill(t, s, single_selected))
+            .on_press_maybe(
+                (!locked && !single_selected)
+                    .then_some(Message::ConnectionSourceChanged(ConnectionSource::SshConfig)),
+            ),
+            button(
+                text(match locale {
+                    Locale::English => "Batch import (SSH config / file)",
+                    Locale::Chinese => "批量导入（SSH 配置 / 配置文件）",
+                })
+                .size(12)
+                .font(theme::font_medium()),
+            )
+            .padding([6, 12])
+            .style(move |t, s| theme::button_pill(t, s, batch_selected))
+            .on_press_maybe((!locked && !batch_selected).then_some(
+                Message::ConnectionSourceChanged(ConnectionSource::SshConfigBatch),
+            )),
+        ]
+        .spacing(8)
+        .align_y(Center),
+    )
+    .padding([10, 14])
+    .width(Fill)
+    .style(theme::subtle_panel)
+    .into()
+}
 
-    cards.into()
+fn inline_notice_banner<'a>(message: &'a str) -> Element<'a, Message> {
+    container(
+        row![
+            icon(Icon::Alert, 15.0, IconTone::Danger),
+            text(message).size(13).style(theme::text_danger),
+        ]
+        .spacing(8)
+        .align_y(Center),
+    )
+    .padding([10, 12])
+    .width(Fill)
+    .style(theme::error_callout)
+    .into()
 }
 
 fn sai_wizard_stepper<'a>(active_step: u8, locale: Locale) -> Element<'a, Message> {
@@ -621,6 +695,10 @@ fn ssh_config_picker_card<'a>(
     ]
     .spacing(10);
 
+    if let Some(notice) = &app.editor.notice {
+        col = col.push(inline_notice_banner(notice));
+    }
+
     let hosts: Vec<_> = app
         .editor
         .import_plan
@@ -717,8 +795,13 @@ fn batch_import_body<'a>(
     .spacing(10)
     .align_y(iced::Alignment::End);
 
+    let mut import_card_col = column![import_source, file_row].spacing(12);
+    if let Some(notice) = &app.editor.notice {
+        import_card_col = import_card_col.push(inline_notice_banner(notice));
+    }
+
     let mut body = column![
-        container(column![import_source, file_row].spacing(12))
+        container(import_card_col)
             .padding([16, 18])
             .width(Fill)
             .style(theme::card),

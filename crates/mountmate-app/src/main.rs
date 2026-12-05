@@ -2623,6 +2623,7 @@ impl App {
                 self.invalidate_mountpoint_preflight();
                 self.editor.import_plan = None;
                 self.editor.import_actions.clear();
+                self.editor.notice = None;
                 self.navigation.show(Screen::ConnectionEditor);
                 self.status = self
                     .program_log
@@ -2654,18 +2655,22 @@ impl App {
                     return Task::none();
                 }
                 self.ui.close_overlays();
+                if mode == self.connection_list_mode {
+                    return Task::none();
+                }
+                if self.connection_list_mode == ConnectionListMode::Reorder {
+                    self.restore_reorder_original();
+                }
                 if mode == ConnectionListMode::Reorder {
-                    self.reorder_original = Some(
+                    self.reorder_original.get_or_insert_with(|| {
                         self.servers
                             .iter()
                             .map(|server| server.id.clone())
-                            .collect(),
-                    );
+                            .collect()
+                    });
                     self.connection_sort = ConnectionSort::SavedOrder;
                     self.connection_search.clear();
                     self.connection_tag_filter = None;
-                } else if self.connection_list_mode == ConnectionListMode::Reorder {
-                    self.reorder_original = None;
                 }
                 self.connection_list_mode = mode;
                 self.selected_connections.clear();
@@ -3152,18 +3157,7 @@ impl App {
                 if self.connection_list_saving {
                     return Task::none();
                 }
-                if let Some(original) = self.reorder_original.take() {
-                    let by_id = self
-                        .servers
-                        .iter()
-                        .cloned()
-                        .map(|server| (server.id.clone(), server))
-                        .collect::<HashMap<_, _>>();
-                    self.servers = original
-                        .into_iter()
-                        .filter_map(|id| by_id.get(&id).cloned())
-                        .collect();
-                }
+                self.restore_reorder_original();
                 self.connection_list_mode = ConnectionListMode::Browse;
             }
             Message::ConnectionsReordered(result) => match result {
@@ -3331,6 +3325,7 @@ impl App {
                     self.settings_draft = None;
                     self.editor.import_plan = None;
                     self.editor.import_actions.clear();
+                    self.editor.notice = None;
                     self.invalidate_mountpoint_preflight();
                     self.navigation.show(Screen::Connections);
                     self.status = self
@@ -3341,6 +3336,7 @@ impl App {
             }
             Message::ConnectionSourceChanged(source) => {
                 self.editor.sai.reset();
+                self.editor.notice = None;
                 if let Some(draft) = &mut self.editor.draft {
                     draft.source = source;
                     if matches!(
@@ -3368,6 +3364,7 @@ impl App {
                 }
             }
             Message::BatchImportSourceChanged(source) => {
+                self.editor.notice = None;
                 if let Some(draft) = &mut self.editor.draft {
                     draft.batch_import_source = source;
                     self.editor.import_plan = None;
@@ -3459,6 +3456,7 @@ impl App {
                 }
             }
             Message::ConnectionFieldChanged(field, value) => {
+                self.editor.notice = None;
                 if let Some(draft) = &mut self.editor.draft {
                     match field {
                         ConnectionField::Name => draft.name = value,
@@ -3732,6 +3730,7 @@ impl App {
                 );
             }
             Message::SshConfigPicked(Some(path)) => {
+                self.editor.notice = None;
                 if let Some(draft) = &mut self.editor.draft {
                     draft.ssh_config_path = path.display().to_string();
                     self.editor.import_plan = None;
@@ -3757,6 +3756,7 @@ impl App {
                 );
             }
             Message::BatchImportPicked(Some(path)) => {
+                self.editor.notice = None;
                 if let Some(draft) = &mut self.editor.draft {
                     draft.ssh_config_path = path.display().to_string();
                     self.editor.import_plan = None;
@@ -3842,17 +3842,29 @@ impl App {
                             .iter()
                             .filter(|item| item.status != ImportStatus::Invalid)
                             .count();
+                        self.editor.notice = if plan.items.is_empty() {
+                            Some(match locale {
+                                Locale::English => {
+                                    "No importable SSH hosts found in this file.".into()
+                                }
+                                Locale::Chinese => "该文件中未找到可导入的 SSH 主机。".into(),
+                            })
+                        } else {
+                            None
+                        };
                         self.status = self.program_log.info(locale.loaded_ssh_hosts(valid));
                         self.editor.import_plan = Some(plan);
                     }
                     Err(error) => {
                         self.editor.import_plan = None;
                         self.editor.import_actions.clear();
+                        self.editor.notice = Some(error.clone());
                         self.status = self.program_log.error(error);
                     }
                 }
             }
             Message::SshHostSelected(host_alias) => {
+                self.editor.notice = None;
                 let server = self
                     .editor
                     .import_plan
@@ -3870,6 +3882,7 @@ impl App {
                 }
             }
             Message::SshImportActionChanged(index, action) => {
+                self.editor.notice = None;
                 if let Some(selected) = self.editor.import_actions.get_mut(index) {
                     *selected = action;
                 }
@@ -3883,6 +3896,7 @@ impl App {
                         self.servers = outcome.servers;
                         self.refresh_mount_targets();
                         self.editor.draft = None;
+                        self.editor.notice = None;
                         self.invalidate_mountpoint_preflight();
                         self.navigation.show(Screen::Connections);
                         self.status = self.program_log.publish(
@@ -3901,7 +3915,10 @@ impl App {
                             self.reconcile_startup_task(),
                         ]);
                     }
-                    Err(error) => self.status = self.program_log.error(error),
+                    Err(error) => {
+                        self.editor.notice = Some(error.clone());
+                        self.status = self.program_log.error(error);
+                    }
                 }
             }
 
@@ -4333,6 +4350,7 @@ impl App {
                 self.editor.draft = Some(draft);
                 self.editor.import_plan = None;
                 self.editor.import_actions.clear();
+                self.editor.notice = None;
                 self.invalidate_mountpoint_preflight();
                 self.navigation.show(Screen::ConnectionEditor);
             }
@@ -4607,6 +4625,7 @@ impl App {
                 self.ui.editor_advanced_open = false;
                 let can_modify = self.can_modify(&id);
                 self.editor.sai.reset();
+                self.editor.notice = None;
                 if let Some(server) = self.servers.iter().find(|server| server.id == id) {
                     self.editor.draft = Some(ConnectionDraft::from_server(server));
                     self.editor.tags_input = server.tags.join(", ");
@@ -5005,6 +5024,22 @@ impl App {
         self.pending_commands.remove(position)
     }
 
+    fn restore_reorder_original(&mut self) {
+        if let Some(original) = self.reorder_original.take() {
+            let by_id = self
+                .servers
+                .iter()
+                .cloned()
+                .map(|server| (server.id.clone(), server))
+                .collect::<HashMap<_, _>>();
+            self.servers = original
+                .into_iter()
+                .filter_map(|id| by_id.get(&id).cloned())
+                .collect();
+            self.refresh_mount_targets();
+        }
+    }
+
     fn open_sai_directory(&mut self, directory: SaiDirectory) -> Task<Message> {
         self.ui.close_overlays();
         let open =
@@ -5236,12 +5271,13 @@ impl App {
         let validated = match draft.validate(&self.servers) {
             Ok(validated) => validated,
             Err(error) => {
-                self.status = self
-                    .program_log
-                    .error(localize_draft_error(self.locale(), &error));
+                let message = localize_draft_error(self.locale(), &error);
+                self.editor.notice = Some(message.clone());
+                self.status = self.program_log.error(message);
                 return Task::none();
             }
         };
+        self.editor.notice = None;
         self.editor_saving = true;
         self.status = self
             .program_log
@@ -5354,11 +5390,12 @@ impl App {
         };
         let config_path = PathBuf::from(draft.ssh_config_path.trim());
         if config_path.as_os_str().is_empty() {
-            self.status = self
-                .program_log
-                .warning(self.locale().text(TextKey::SshConfigPathRequired).into());
+            let message: String = self.locale().text(TextKey::SshConfigPathRequired).into();
+            self.editor.notice = Some(message.clone());
+            self.status = self.program_log.warning(message);
             return Task::none();
         }
+        self.editor.notice = None;
         let existing = self.servers.clone();
         let protected: HashSet<_> = existing
             .iter()
@@ -5397,23 +5434,23 @@ impl App {
 
     fn save_ssh_batch(&mut self) -> Task<Message> {
         let Some(plan) = &self.editor.import_plan else {
-            self.status = self
-                .program_log
-                .warning(self.locale().text(TextKey::LoadSshBeforeImport).into());
+            let message: String = self.locale().text(TextKey::LoadSshBeforeImport).into();
+            self.editor.notice = Some(message.clone());
+            self.status = self.program_log.warning(message);
             return Task::none();
         };
         let updates = match plan.apply(&self.editor.import_actions, &self.servers) {
             Ok(updates) if !updates.is_empty() => updates,
             Ok(_) => {
-                self.status = self
-                    .program_log
-                    .warning(self.locale().text(TextKey::SelectSshHost).into());
+                let message: String = self.locale().text(TextKey::SelectSshHost).into();
+                self.editor.notice = Some(message.clone());
+                self.status = self.program_log.warning(message);
                 return Task::none();
             }
             Err(error) => {
-                self.status = self
-                    .program_log
-                    .error(localize_draft_error(self.locale(), &error));
+                let message = localize_draft_error(self.locale(), &error);
+                self.editor.notice = Some(message.clone());
+                self.status = self.program_log.error(message);
                 return Task::none();
             }
         };
@@ -5421,11 +5458,12 @@ impl App {
             .iter()
             .any(|s| self.servers.iter().any(|old| old.id == s.id) && !self.can_modify(&s.id))
         {
-            self.status = self
-                .program_log
-                .warning(connection_settings_locked_help(self.locale()).into());
+            let message: String = connection_settings_locked_help(self.locale()).into();
+            self.editor.notice = Some(message.clone());
+            self.status = self.program_log.warning(message);
             return Task::none();
         }
+        self.editor.notice = None;
         self.editor_saving = true;
         self.status = self
             .program_log
@@ -8968,8 +9006,8 @@ fn status_publication_is_current(
     generation == current_generation && expected_status == current_status
 }
 
-fn transfer_label(locale: Locale, snapshot: &TransferSnapshot) -> String {
-    ui::transfers::human_transfer_summary(locale, snapshot)
+fn transfer_label(locale: Locale, snapshot: &TransferSnapshot, confirmed_synced: bool) -> String {
+    ui::transfers::human_transfer_summary(locale, snapshot, confirmed_synced)
 }
 
 fn retain_dismissed_transfers(

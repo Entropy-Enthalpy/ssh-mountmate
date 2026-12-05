@@ -5,10 +5,11 @@ use mountmate_core::connection::ConnectionSource;
 use mountmate_core::transfer::{TransferFile, TransferSnapshot};
 
 use super::i18n::{Locale, TextKey};
+use super::mount_feedback::WritebackState;
 use super::ui::components::{hairline, sai_micro_badge};
 use super::ui::svg_icons::{Icon, IconTone, icon};
 use super::ui::theme::{self, ProgressTone};
-use super::{Message, format_bytes, transfer_is_active, transfer_label};
+use super::{Message, format_bytes, transfer_label};
 
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct TransferTotals {
@@ -70,8 +71,7 @@ pub(crate) fn totals<'a>(
 
 pub(crate) fn connection_view<'a>(
     server: &'a ServerConfig,
-    snapshot: Option<&'a TransferSnapshot>,
-    error: Option<&'a String>,
+    state: WritebackState<'a>,
     locale: Locale,
 ) -> Element<'a, Message> {
     let leading_mark: Element<'a, Message> =
@@ -91,65 +91,82 @@ pub(crate) fn connection_view<'a>(
         .align_y(Center),
     ]
     .spacing(8);
-    if let Some(error) = error {
-        content = content
-            .push(
-                text(locale.text(TextKey::TransferStateUnavailable))
-                    .size(13)
-                    .style(theme::text_danger),
-            )
-            .push(text(error).size(12).style(theme::text_secondary));
-    } else if let Some(snapshot) = snapshot {
-        let tone = if snapshot.errors > 0 || snapshot.out_of_space {
-            ProgressTone::Danger
-        } else {
-            ProgressTone::Normal
-        };
-        content = content.push(text(transfer_label(locale, snapshot)).size(13).style(
-            if tone == ProgressTone::Danger {
-                theme::text_danger
+    match state {
+        WritebackState::Unavailable(error) => {
+            content = content
+                .push(
+                    text(locale.text(TextKey::TransferStateUnavailable))
+                        .size(13)
+                        .style(theme::text_danger),
+                )
+                .push(text(error).size(12).style(theme::text_secondary));
+        }
+        WritebackState::Active(snapshot) => {
+            let tone = if snapshot.errors > 0 || snapshot.out_of_space {
+                ProgressTone::Danger
             } else {
-                theme::text_secondary
-            },
-        ));
-        if transfer_is_active(snapshot) {
+                ProgressTone::Normal
+            };
+            content = content
+                .push(text(transfer_label(locale, snapshot, false)).size(13).style(
+                    if tone == ProgressTone::Danger {
+                        theme::text_danger
+                    } else {
+                        theme::text_secondary
+                    },
+                ))
+                .push(
+                    progress_bar(0.0..=100.0, snapshot.percentage as f32)
+                        .girth(Length::Fixed(3.0))
+                        .style(move |t| theme::progress_thin(t, tone)),
+                );
+            if snapshot.out_of_space {
+                content = content.push(
+                    text(match locale {
+                        Locale::English => {
+                            "Local cache is full. Free disk space to continue writing back."
+                        }
+                        Locale::Chinese => "本地缓存空间不足，请清理磁盘空间后继续写回远端。",
+                    })
+                    .size(12)
+                    .style(theme::text_danger),
+                );
+            }
+            if snapshot.files.is_empty() {
+                content = content.push(
+                    text(match locale {
+                        Locale::English => "Writing file changes back to remote in the background…",
+                        Locale::Chinese => "正在后台将文件更改写回远端…",
+                    })
+                    .size(12)
+                    .style(theme::text_secondary),
+                );
+            }
+            for file in &snapshot.files {
+                content = content.push(hairline()).push(file_view(file, locale));
+            }
+        }
+        WritebackState::ConfirmedSynced(snapshot) => {
             content = content.push(
-                progress_bar(0.0..=100.0, snapshot.percentage as f32)
-                    .girth(Length::Fixed(3.0))
-                    .style(move |t| theme::progress_thin(t, tone)),
+                text(transfer_label(locale, snapshot, true))
+                    .size(13)
+                    .style(theme::text_secondary),
             );
         }
-        if snapshot.out_of_space {
+        WritebackState::AwaitingConfirmation => {
             content = content.push(
-                text(match locale {
-                    Locale::English => {
-                        "Local cache is full. Free disk space to continue writing back."
-                    }
-                    Locale::Chinese => "本地缓存空间不足，请清理磁盘空间后继续写回远端。",
-                })
-                .size(12)
-                .style(theme::text_danger),
+                text(locale.text(TextKey::WaitingRemoteConfirmation))
+                    .size(13)
+                    .style(theme::text_secondary),
             );
         }
-        if snapshot.files.is_empty() && transfer_is_active(snapshot) {
+        WritebackState::Checking => {
             content = content.push(
-                text(match locale {
-                    Locale::English => "Writing file changes back to remote in the background…",
-                    Locale::Chinese => "正在后台将文件更改写回远端…",
-                })
-                .size(12)
-                .style(theme::text_secondary),
+                text(locale.text(TextKey::CheckingTransferState))
+                    .size(13)
+                    .style(theme::text_secondary),
             );
         }
-        for file in &snapshot.files {
-            content = content.push(hairline()).push(file_view(file, locale));
-        }
-    } else {
-        content = content.push(
-            text(locale.text(TextKey::CheckingTransferState))
-                .size(13)
-                .style(theme::text_secondary),
-        );
     }
     container(content)
         .padding([13, 16])
