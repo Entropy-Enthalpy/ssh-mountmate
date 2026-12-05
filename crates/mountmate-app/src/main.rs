@@ -5006,7 +5006,7 @@ impl App {
     }
 
     fn open_sai_directory(&mut self, directory: SaiDirectory) -> Task<Message> {
-        self.ui.close_menus();
+        self.ui.close_overlays();
         let open =
             self.directory_link
                 .begin(directory, &self.paths, self.editor.sai.pending_login());

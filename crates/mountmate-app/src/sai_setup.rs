@@ -968,9 +968,12 @@ impl State {
             content = content.push(
                 row![
                     status_dot(StatusTone::Busy),
-                    text(tr("Checking service and starting sign-in…", "正在检查服务并发起登录…"))
-                        .size(13)
-                        .style(theme::text_secondary),
+                    text(tr(
+                        "Checking service and starting sign-in…",
+                        "正在检查服务并发起登录…"
+                    ))
+                    .size(13)
+                    .style(theme::text_secondary),
                 ]
                 .spacing(8)
                 .align_y(Center),

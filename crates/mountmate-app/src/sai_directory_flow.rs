@@ -285,7 +285,11 @@ impl State {
                 row![
                     sai_micro_badge(),
                     status_dot(StatusTone::Busy),
-                    text(tr("Directory will open after sign-in.", "登录后将打开目录。")).size(13),
+                    text(tr(
+                        "Directory will open after sign-in.",
+                        "登录后将打开目录。"
+                    ))
+                    .size(13),
                     Space::new().width(Fill),
                     button(
                         text(tr("Cancel directory open", "取消打开"))
@@ -408,9 +412,12 @@ impl State {
                 }
                 Phase::Authorizing(login) => {
                     content = content.push(
-                        text(tr("Sign in to SAI in your browser.", "请在浏览器登录 SAI。"))
-                            .size(13)
-                            .style(theme::text_secondary),
+                        text(tr(
+                            "Sign in to SAI in your browser.",
+                            "请在浏览器登录 SAI。",
+                        ))
+                        .size(13)
+                        .style(theme::text_secondary),
                     );
                     if self.browser_failed || !login.has_complete_verification_url() {
                         let manual_card = container(
