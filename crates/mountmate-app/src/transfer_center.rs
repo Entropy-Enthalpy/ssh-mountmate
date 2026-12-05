@@ -107,21 +107,22 @@ pub(crate) fn connection_view<'a>(
             } else {
                 ProgressTone::Normal
             };
-            content = content
-                .push(
-                    text(transfer_label(locale, snapshot, false))
-                        .size(13)
-                        .style(if tone == ProgressTone::Danger {
-                            theme::text_danger
-                        } else {
-                            theme::text_secondary
-                        }),
-                )
-                .push(
+            content = content.push(
+                text(transfer_label(locale, snapshot, false))
+                    .size(13)
+                    .style(if tone == ProgressTone::Danger {
+                        theme::text_danger
+                    } else {
+                        theme::text_secondary
+                    }),
+            );
+            if snapshot.files.is_empty() && snapshot.queued_bytes > 0 {
+                content = content.push(
                     progress_bar(0.0..=100.0, snapshot.percentage as f32)
                         .girth(Length::Fixed(3.0))
                         .style(move |t| theme::progress_thin(t, tone)),
                 );
+            }
             if snapshot.out_of_space {
                 content = content.push(
                     text(match locale {
@@ -232,7 +233,7 @@ fn file_view(file: &TransferFile, locale: Locale) -> Element<'_, Message> {
             text(format!("{state}{retries}"))
                 .size(12)
                 .style(if file.tries > 0 {
-                    theme::text_danger
+                    theme::text_warning
                 } else {
                     theme::text_secondary
                 }),

@@ -1,6 +1,6 @@
 //! Calibrated light and dark Apple-inspired palettes and widget styles.
 
-use iced::widget::{button, container, pick_list, progress_bar, rule, text, text_input};
+use iced::widget::{button, container, pick_list, progress_bar, rule, text, text_input, toggler};
 use iced::{Background, Border, Color, Font, Shadow, Theme, Vector, font, theme::Palette};
 use mountmate_core::{AccentColor, AppearanceMode};
 
@@ -698,13 +698,16 @@ pub(crate) fn accent_badge(theme: &Theme) -> container::Style {
 
 pub(crate) fn logo_tile(theme: &Theme, radius: f32) -> container::Style {
     let t = tokens(theme);
-    let bg = if t.dark {
-        Color::from_rgb8(245, 247, 250)
+    let (bg, border_color) = if t.dark {
+        (
+            Color::from_rgb8(29, 38, 54),
+            Color::from_rgba(124.0 / 255.0, 192.0 / 255.0, 1.0, 0.22),
+        )
     } else {
-        Color::WHITE
+        (Color::WHITE, t.divider)
     };
     container::Style::default().background(bg).border(Border {
-        color: t.divider,
+        color: border_color,
         width: 1.0,
         radius: radius.into(),
     })
@@ -868,6 +871,63 @@ pub(crate) fn progress_thin(theme: &Theme, tone: ProgressTone) -> progress_bar::
     }
 }
 
+pub(crate) fn toggler_style(theme: &Theme, status: toggler::Status) -> toggler::Style {
+    let t = tokens(theme);
+    let (track, knob, track_border) = match status {
+        toggler::Status::Active { is_toggled: true } => {
+            (t.accent_fill, Color::WHITE, Color::TRANSPARENT)
+        }
+        toggler::Status::Hovered { is_toggled: true } => (
+            shift_color(t.accent_fill, if t.dark { 0.06 } else { -0.05 }),
+            Color::WHITE,
+            Color::TRANSPARENT,
+        ),
+        toggler::Status::Disabled { is_toggled: true } => (
+            with_alpha(t.accent_fill, 0.38),
+            with_alpha(Color::WHITE, 0.72),
+            Color::TRANSPARENT,
+        ),
+        toggler::Status::Active { is_toggled: false } => (
+            if t.dark {
+                Color::from_rgb8(62, 66, 76)
+            } else {
+                Color::from_rgb8(210, 212, 218)
+            },
+            if t.dark {
+                Color::from_rgb8(232, 234, 240)
+            } else {
+                Color::WHITE
+            },
+            t.divider,
+        ),
+        toggler::Status::Hovered { is_toggled: false } => (
+            if t.dark {
+                Color::from_rgb8(76, 80, 92)
+            } else {
+                Color::from_rgb8(194, 196, 204)
+            },
+            Color::WHITE,
+            t.border_strong,
+        ),
+        toggler::Status::Disabled { is_toggled: false } => (
+            with_alpha(t.subtle, 0.7),
+            with_alpha(t.ink_muted, 0.6),
+            t.divider,
+        ),
+    };
+    toggler::Style {
+        background: Background::Color(track),
+        background_border_width: if track_border.a > 0.0 { 1.0 } else { 0.0 },
+        background_border_color: track_border,
+        foreground: Background::Color(knob),
+        foreground_border_width: 0.0,
+        foreground_border_color: Color::TRANSPARENT,
+        text_color: Some(t.ink_primary),
+        border_radius: None,
+        padding_ratio: 0.12,
+    }
+}
+
 pub(crate) fn text_primary(theme: &Theme) -> text::Style {
     text::Style {
         color: Some(tokens(theme).ink_primary),
@@ -889,6 +949,12 @@ pub(crate) fn text_muted(theme: &Theme) -> text::Style {
 pub(crate) fn text_accent(theme: &Theme) -> text::Style {
     text::Style {
         color: Some(tokens(theme).accent),
+    }
+}
+
+pub(crate) fn text_warning(theme: &Theme) -> text::Style {
+    text::Style {
+        color: Some(tokens(theme).warning),
     }
 }
 

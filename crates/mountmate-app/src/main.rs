@@ -1277,7 +1277,6 @@ enum Message {
     TransfersLoaded(Vec<(FeedbackRequest, Result<TransferSnapshot, String>)>),
     NotificationFinished(Result<(), String>),
     PopupOpened(window::Id),
-    ClosePopup(window::Id),
     TogglePopupDetails,
     CloseRequested(window::Id),
     ExitDecision(bool),
@@ -1589,6 +1588,33 @@ impl App {
             .map(|draft| draft.language)
             .unwrap_or_else(|| Language::from_value(&self.settings.language));
         Locale::from_preference(preference, self.system_locale)
+    }
+
+    pub(crate) fn is_dark_theme(&self) -> bool {
+        let (mode, _) = effective_appearance(&self.settings, self.settings_draft.as_ref());
+        match mode {
+            AppearanceMode::System => self.system_theme_dark,
+            AppearanceMode::Light => false,
+            AppearanceMode::Dark => true,
+        }
+    }
+
+    fn sync_native_window_themes(&self) -> Task<Message> {
+        let dark = self.is_dark_theme();
+        let mut tasks = Vec::new();
+        if self.main_window_ready {
+            tasks.push(set_native_window_theme(self.main_window, dark));
+        }
+        if let Some(id) = self.transfer_popup {
+            tasks.push(set_native_window_theme(id, dark));
+        }
+        if let Some(id) = self.log_window {
+            tasks.push(set_native_window_theme(id, dark));
+        }
+        if let Some(id) = self.terminal_window {
+            tasks.push(set_native_window_theme(id, dark));
+        }
+        Task::batch(tasks)
     }
 
     fn theme(&self, _window: window::Id) -> Theme {
@@ -2152,7 +2178,7 @@ impl App {
             Message::TerminalWindowOpened(id) => {
                 if self.terminal_window == Some(id) {
                     diagnostic_trace(&format!("interactive terminal window opened {id:?}"));
-                    return Task::none();
+                    return set_native_window_theme(id, self.is_dark_theme());
                 }
             }
             Message::OpenInteractiveTerminal(id) => return self.open_terminal_window(id),
@@ -2199,7 +2225,10 @@ impl App {
                     } else {
                         self.global_progress_state()
                     };
-                    let mut tasks = vec![set_native_global_progress(id, progress)];
+                    let mut tasks = vec![
+                        set_native_global_progress(id, progress),
+                        set_native_window_theme(id, self.is_dark_theme()),
+                    ];
                     if !self.update_cleanup_started {
                         self.update_cleanup_started = true;
                         if health_confirmed {
@@ -2522,28 +2551,10 @@ impl App {
                     "shared transfer popup opened for {} connection(s) {id:?}",
                     self.active_transfer_ids().len()
                 ));
-                return configure_popup_window(id, transfer_popup_size(false));
-            }
-            Message::ClosePopup(id) => {
-                let mut tasks = vec![window::close(id)];
-                if self.transfer_popup == Some(id) {
-                    self.dismissed_popups.extend(self.active_transfer_ids());
-                    self.transfer_popup = None;
-                    self.transfer_popup_expanded = false;
-                    if !self.popup_close_notice_shown {
-                        self.popup_close_notice_shown = true;
-                        self.status = self.program_log.info(match locale {
-                            Locale::English => {
-                                "Transfer window hidden; uploads continue in the background".into()
-                            }
-                            Locale::Chinese => "传输窗口已隐藏；上传仍在后台继续".into(),
-                        });
-                        tasks.push(show_native_notification(background_transfer_notification(
-                            locale,
-                        )));
-                    }
-                }
-                return Task::batch(tasks);
+                return Task::batch([
+                    configure_popup_window(id, transfer_popup_size(false)),
+                    set_native_window_theme(id, self.is_dark_theme()),
+                ]);
             }
             Message::TogglePopupDetails => {
                 let Some(id) = self.transfer_popup else {
@@ -3255,7 +3266,10 @@ impl App {
             Message::OpenLogChooser => return self.open_log_window(None),
             Message::LogWindowOpened(id) => {
                 if self.log_window == Some(id) {
-                    return window::gain_focus(id);
+                    return Task::batch([
+                        window::gain_focus(id),
+                        set_native_window_theme(id, self.is_dark_theme()),
+                    ]);
                 }
             }
             Message::OpenLog(id) => return self.open_log(id),
@@ -3337,6 +3351,7 @@ impl App {
                         .program_log
                         .info(self.locale().text(TextKey::Ready).into());
                     self.sync_tray();
+                    return self.sync_native_window_themes();
                 }
             }
             Message::ConnectionSourceChanged(source) => {
@@ -4227,6 +4242,7 @@ impl App {
                 if let Some(draft) = &mut self.settings_draft {
                     draft.appearance_mode = mode;
                 }
+                return self.sync_native_window_themes();
             }
             Message::AccentColorChanged(accent) => {
                 if let Some(draft) = &mut self.settings_draft {
@@ -4378,6 +4394,7 @@ impl App {
                                 .warning
                                 .unwrap_or_else(|| locale.text(TextKey::SettingsSaved).into()),
                         );
+                        return self.sync_native_window_themes();
                     }
                     Err(error) => self.status = self.program_log.error(error),
                 }
@@ -6902,7 +6919,7 @@ impl App {
     }
 
     fn screen_view(&self) -> Element<'_, Message> {
-        if let Some(view) = self.directory_link.view(self.locale()) {
+        if let Some(view) = self.directory_link.view(self.locale(), self.is_dark_theme()) {
             if self.directory_link.editor_login().is_some() {
                 return column![view.map(Message::DirectoryLink), self.navigation_view()].into();
             }
@@ -9044,12 +9061,12 @@ fn popup_transfer_summary(
     if totals.errors > 0 {
         return match locale {
             Locale::English => format!(
-                "{} upload error(s) across {connection_count} connection(s)",
+                "{} write-back error(s) · {connection_count} mount(s)",
                 totals.errors
             ),
             Locale::Chinese => {
                 format!(
-                    "{} 个上传错误，涉及 {connection_count} 个挂载",
+                    "{} 个写回异常 · 涉及 {connection_count} 个挂载",
                     totals.errors
                 )
             }
@@ -9058,13 +9075,13 @@ fn popup_transfer_summary(
     if totals.progress_available && totals.total_bytes > 0 {
         match locale {
             Locale::English => format!(
-                "{} file(s) pending - {} of {} uploaded",
+                "Writing back {} file(s) · {} / {}",
                 totals.pending_files,
                 format_bytes(totals.transferred_bytes),
                 format_bytes(totals.total_bytes)
             ),
             Locale::Chinese => format!(
-                "{} 个文件待传 - 已上传 {} / {}",
+                "正在写回 {} 个文件 · {} / {}",
                 totals.pending_files,
                 format_bytes(totals.transferred_bytes),
                 format_bytes(totals.total_bytes)
@@ -9073,12 +9090,12 @@ fn popup_transfer_summary(
     } else {
         match locale {
             Locale::English => format!(
-                "{} file(s) pending across {connection_count} connection(s)",
+                "Writing back {} file(s) · {connection_count} mount(s)",
                 totals.pending_files
             ),
             Locale::Chinese => {
                 format!(
-                    "{} 个文件待传，涉及 {connection_count} 个挂载",
+                    "正在写回 {} 个文件 · 涉及 {connection_count} 个挂载",
                     totals.pending_files
                 )
             }
@@ -9442,6 +9459,76 @@ fn configure_popup_window(id: window::Id, size: Size) -> Task<Message> {
             window::move_to(id, position)
         }
     })
+}
+
+#[cfg(windows)]
+fn set_native_window_theme(id: window::Id, dark: bool) -> Task<Message> {
+    use window::raw_window_handle::RawWindowHandle;
+
+    window::run(id, move |window| {
+        let Ok(handle) = window.window_handle() else {
+            return;
+        };
+        let RawWindowHandle::Win32(handle) = handle.as_raw() else {
+            return;
+        };
+        apply_windows_titlebar_theme(handle.hwnd.get(), dark);
+    })
+    .discard()
+}
+
+#[cfg(not(windows))]
+fn set_native_window_theme(_id: window::Id, _dark: bool) -> Task<Message> {
+    Task::none()
+}
+
+#[cfg(windows)]
+fn apply_windows_titlebar_theme(hwnd: isize, dark: bool) {
+    #[link(name = "dwmapi")]
+    unsafe extern "system" {
+        fn DwmSetWindowAttribute(hwnd: isize, attribute: u32, value: *const i32, size: u32) -> i32;
+    }
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn SetWindowPos(
+            window: isize,
+            insert_after: isize,
+            x: i32,
+            y: i32,
+            width: i32,
+            height: i32,
+            flags: u32,
+        ) -> i32;
+    }
+
+    const DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1: u32 = 19;
+    const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+    const SWP_NOSIZE: u32 = 0x0001;
+    const SWP_NOMOVE: u32 = 0x0002;
+    const SWP_NOZORDER: u32 = 0x0004;
+    const SWP_NOACTIVATE: u32 = 0x0010;
+    const SWP_FRAMECHANGED: u32 = 0x0020;
+
+    let enabled = i32::from(dark);
+    let size = std::mem::size_of::<i32>() as u32;
+    unsafe {
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &enabled, size);
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1,
+            &enabled,
+            size,
+        );
+        SetWindowPos(
+            hwnd,
+            0,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+    }
 }
 
 #[cfg(windows)]
@@ -10175,11 +10262,11 @@ mod localization_tests {
         };
         assert_eq!(
             popup_transfer_summary(Locale::English, &totals, 2),
-            "3 file(s) pending - 100 B of 400 B uploaded"
+            "Writing back 3 file(s) · 100 B / 400 B"
         );
         assert_eq!(
             popup_transfer_summary(Locale::Chinese, &totals, 2),
-            "3 个文件待传 - 已上传 100 B / 400 B"
+            "正在写回 3 个文件 · 100 B / 400 B"
         );
     }
 

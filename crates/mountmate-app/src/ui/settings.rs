@@ -321,12 +321,16 @@ fn general_section<'a>(
             ]
             .spacing(6)
             .align_y(Center),
-            toggler(draft.auto_show_transfers).on_toggle(Message::AutoTransfersChanged),
+            toggler(draft.auto_show_transfers)
+                .on_toggle(Message::AutoTransfersChanged)
+                .style(theme::toggler_style),
         ),
         hairline(),
         setting_row(
             text(locale.text(TextKey::CheckUpdatesAutomatically)).size(14),
-            toggler(draft.auto_check_updates).on_toggle(Message::AutoUpdatesChanged),
+            toggler(draft.auto_check_updates)
+                .on_toggle(Message::AutoUpdatesChanged)
+                .style(theme::toggler_style),
         ),
     ]
     .width(Fill);
@@ -396,6 +400,7 @@ fn general_section<'a>(
                     .on_toggle(move |value| {
                         Message::SettingsConnectionStartupChanged(startup_id.clone(), value)
                     })
+                    .style(theme::toggler_style)
                     .into()
             } else {
                 text(match locale {
@@ -425,7 +430,7 @@ fn general_section<'a>(
     }
 
     // Brand attribution + software updates card
-    let brand_logo = container(sai_mountmate_logo(34.0))
+    let brand_logo = container(sai_mountmate_logo(34.0, app.is_dark_theme()))
         .width(Length::Fixed(42.0))
         .height(Length::Fixed(42.0))
         .center_x(Length::Fixed(42.0))
@@ -575,7 +580,7 @@ fn general_section<'a>(
     let mut sections = column![
         group_title(match locale {
             Locale::English => "General",
-            Locale::Chinese => "常规",
+            Locale::Chinese => "通用",
         }),
         container(update_col)
             .padding([14, 16])

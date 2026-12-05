@@ -68,15 +68,10 @@ fn corner_status_dot<'a, M: 'a>(tone: StatusTone) -> Element<'a, M> {
         .into()
 }
 
-/// 18x18 official SAI micro badge for SAI storage section headers and setup cards.
+/// 16px monochrome vector SAI emblem that adapts cleanly to light, dark, and
+/// accent foreground colors without a white tile box.
 pub(crate) fn sai_micro_badge<'a, M: 'a>() -> Element<'a, M> {
-    container(sai_mark(13.0))
-        .width(Length::Fixed(18.0))
-        .height(Length::Fixed(18.0))
-        .center_x(Length::Fixed(18.0))
-        .center_y(Length::Fixed(18.0))
-        .style(|t| theme::logo_tile(t, 4.0))
-        .into()
+    icon(Icon::SaiMark, 16.0, IconTone::Accent)
 }
 
 /// 36x36 rounded squircle drive tile with bottom-right status badge dot.
@@ -86,9 +81,10 @@ pub(crate) fn drive_tile_with_dot<'a, M: 'a>(
     mounted: bool,
     has_error: bool,
     tone: StatusTone,
+    dark: bool,
 ) -> Element<'a, M> {
     let base_tile = if is_sai && !has_error {
-        container(sai_mark(24.0))
+        container(sai_mark(24.0, dark))
             .width(Length::Fixed(36.0))
             .height(Length::Fixed(36.0))
             .center_x(Length::Fixed(36.0))
@@ -477,7 +473,7 @@ pub(crate) fn transfer_capsule<'a>(
 
 /// First-run empty state featuring the official SAI MountMate brand mark and
 /// balanced entry points for both SAI parallel storage and open-source SSH use.
-pub(crate) fn empty_state<'a>(locale: Locale, can_add: bool) -> Element<'a, Message> {
+pub(crate) fn empty_state<'a>(locale: Locale, can_add: bool, dark: bool) -> Element<'a, Message> {
     let headline = match locale {
         Locale::English => "Mount SAI parallel storage and SSH servers as local drives",
         Locale::Chinese => "把 SAI 超算存储与 SSH 服务器，直接变成你的本地磁盘",
@@ -508,7 +504,7 @@ pub(crate) fn empty_state<'a>(locale: Locale, can_add: bool) -> Element<'a, Mess
         Locale::Chinese => "由 SAI 开源维护（MIT）· 无需 SAI 账号即可挂载任意 SSH 服务器",
     };
 
-    let emblem = container(sai_mountmate_logo(56.0))
+    let emblem = container(sai_mountmate_logo(56.0, dark))
         .width(Length::Fixed(68.0))
         .height(Length::Fixed(68.0))
         .center_x(Length::Fixed(68.0))
@@ -531,7 +527,15 @@ pub(crate) fn empty_state<'a>(locale: Locale, can_add: bool) -> Element<'a, Mess
             row![
                 button(
                     row![
-                        sai_micro_badge(),
+                        icon(
+                            Icon::SaiMark,
+                            16.0,
+                            if can_add {
+                                IconTone::OnAccent
+                            } else {
+                                IconTone::Disabled
+                            },
+                        ),
                         text(sai_cta).size(13).font(theme::font_medium()),
                     ]
                     .spacing(8)

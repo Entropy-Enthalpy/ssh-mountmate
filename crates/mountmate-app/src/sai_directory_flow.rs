@@ -271,7 +271,7 @@ impl State {
         Task::none()
     }
 
-    pub(super) fn view(&self, locale: Locale) -> Option<Element<'_, Message>> {
+    pub(super) fn view(&self, locale: Locale, dark: bool) -> Option<Element<'_, Message>> {
         let tr = |en, zh| if locale == Locale::English { en } else { zh };
         let id = self.generation;
 
@@ -310,7 +310,7 @@ impl State {
             return Some(column![banner, hairline()].width(Fill).into());
         }
 
-        let brand_logo = container(sai_mountmate_logo(36.0))
+        let brand_logo = container(sai_mountmate_logo(36.0, dark))
             .width(Length::Fixed(44.0))
             .height(Length::Fixed(44.0))
             .center_x(Length::Fixed(44.0))

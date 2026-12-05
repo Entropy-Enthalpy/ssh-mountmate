@@ -11,12 +11,13 @@ use iced::widget::{
 use iced::{Center, Element, Fill, Length};
 use mountmate_core::connection::{
     BatchImportSource, ConnectionDraft, ConnectionSource, ImportAction, ImportStatus,
+    PreservedSecretState,
 };
 use mountmate_core::credential::CredentialKind;
 use mountmate_core::{AuthMethod, ConnectionMethod};
 
 use super::UiMessage;
-use super::components::{hairline, sai_micro_badge, top_bar};
+use super::components::{hairline, top_bar};
 use super::svg_icons::{Icon, IconTone, icon};
 use super::theme;
 use crate::connection_editor::{MappingRow, MountpointPreflight, RemotePathChange};
@@ -62,6 +63,40 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
             .is_some_and(|id| !app.mapping_can_modify(id))
         || mountpoint_choice(&draft.mountpoint) != "custom"
         || app.editor.preflight.allows_save();
+    let sai_pre_auth = draft.source == ConnectionSource::SaiCluster
+        && draft.editing_id.is_none()
+        && !sai_setup::State::can_choose_directories(draft);
+    let form_ready = match draft.source {
+        ConnectionSource::SaiCluster => {
+            !sai_pre_auth
+                && !draft.name.trim().is_empty()
+                && (draft.primary_mount || !draft.mounts.is_empty())
+        }
+        ConnectionSource::SshConfigBatch => app.editor.import_plan.as_ref().is_some_and(|plan| {
+            app.editor
+                .import_actions
+                .iter()
+                .take(plan.items.len())
+                .any(|action| *action != ImportAction::Ignore)
+        }),
+        ConnectionSource::SshConfig => {
+            !draft.host_alias.trim().is_empty() && !draft.name.trim().is_empty()
+        }
+        ConnectionSource::Manual => {
+            (!requirements.name || !draft.name.trim().is_empty())
+                && (!requirements.host || !draft.host.trim().is_empty())
+                && (!requirements.user || !draft.user.trim().is_empty())
+                && (!requirements.key_file || !draft.key_file.trim().is_empty())
+                && (!requirements.password
+                    || !draft.password.is_empty()
+                    || draft.preserved_secret_state(CredentialKind::Password)
+                        != PreservedSecretState::Absent)
+        }
+    };
+    let can_save = !app.editor_saving
+        && !app.editor.sai.in_progress()
+        && mountpoint_allows_save
+        && form_ready;
 
     let header = top_bar(
         row![
@@ -95,10 +130,7 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
         )
         .padding([6, 16])
         .style(theme::button_primary)
-        .on_press_maybe(
-            (!app.editor_saving && !app.editor.sai.in_progress() && mountpoint_allows_save)
-                .then_some(Message::SaveConnection),
-        ),
+        .on_press_maybe(can_save.then_some(Message::SaveConnection)),
     );
 
     if app.editor_saving {
@@ -257,11 +289,8 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
     }
 
     // For a brand-new HPC storage connection before sign-in finishes, keep raw
-    // SSH fields tucked away so the user focuses solely on the 3-step guide.
-    let sai_pre_auth = draft.source == ConnectionSource::SaiCluster
-        && draft.editing_id.is_none()
-        && !sai_setup::State::can_choose_directories(draft);
-
+    // SSH fields and advanced options tucked away so the user focuses solely on
+    // the 3-step sign-in guide.
     if !sai_pre_auth {
         // Core 4-field card: Name, Host + User, Auth, Remote directory
         let mut core_card = column![
@@ -288,13 +317,13 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
                         locale.text(TextKey::IpHost),
                         &draft.host,
                         ConnectionField::Host,
-                        requirements.host,
+                        requirements.host && !source_locked,
                     ),
                     field_controls.input(
                         locale.text(TextKey::User),
                         &draft.user,
                         ConnectionField::User,
-                        requirements.user,
+                        requirements.user && !source_locked,
                     ),
                 ]
                 .spacing(12),
@@ -329,60 +358,61 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
 
         // Mount points section
         page_sections = page_sections.push(mount_points_card(app, draft, locale));
-    }
 
-    // Collapsible Advanced Options (Port, Alias, Transport/OpenSSH/Interactive, Managed SSH, Tags, Login Startup)
-    let show_advanced = app.ui.editor_advanced_open;
-    let advanced_toggle = button(
-        row![
-            icon(
-                if show_advanced {
-                    Icon::ChevronDown
-                } else {
-                    Icon::ChevronRight
-                },
-                14.0,
-                IconTone::Secondary,
-            ),
-            text(match locale {
-                Locale::English => "Advanced options",
-                Locale::Chinese => "高级选项",
-            })
-            .size(13)
-            .font(theme::font_medium()),
-            Space::new().width(Fill),
-            text(match locale {
-                Locale::English => "Port, protocol, tags & startup",
-                Locale::Chinese => "端口、连接方式、标签与自启",
-            })
-            .size(12)
-            .style(theme::text_muted),
-        ]
-        .spacing(8)
-        .align_y(Center),
-    )
-    .padding([11, 16])
-    .width(Fill)
-    .style(theme::button_menu_item)
-    .on_press(Message::Ui(UiMessage::ToggleEditorAdvanced));
+        // Collapsible Advanced Options (Port, Alias, Transport/OpenSSH/Interactive, Managed SSH, Tags, Login Startup)
+        let show_advanced = app.ui.editor_advanced_open;
+        let advanced_toggle = button(
+            row![
+                icon(
+                    if show_advanced {
+                        Icon::ChevronDown
+                    } else {
+                        Icon::ChevronRight
+                    },
+                    14.0,
+                    IconTone::Secondary,
+                ),
+                text(match locale {
+                    Locale::English => "Advanced options",
+                    Locale::Chinese => "高级选项",
+                })
+                .size(13)
+                .font(theme::font_medium()),
+                Space::new().width(Fill),
+                text(match locale {
+                    Locale::English => "Port, protocol, tags & startup",
+                    Locale::Chinese => "端口、连接方式、标签与自启",
+                })
+                .size(12)
+                .style(theme::text_muted),
+            ]
+            .spacing(8)
+            .align_y(Center),
+        )
+        .padding([11, 16])
+        .width(Fill)
+        .style(theme::button_menu_item)
+        .on_press(Message::Ui(UiMessage::ToggleEditorAdvanced));
 
-    let mut advanced_wrapper = column![advanced_toggle].width(Fill);
-    if show_advanced {
-        let advanced_body = advanced_options_body(
-            app,
-            draft,
-            &mounted_controls,
-            &field_controls,
-            &requirements,
-            field_locked,
-            source_locked,
-            locale,
-        );
-        advanced_wrapper = advanced_wrapper
-            .push(hairline())
-            .push(container(mounted_controls.freeze(advanced_body)).padding([14, 16]));
+        let mut advanced_wrapper = column![advanced_toggle].width(Fill);
+        if show_advanced {
+            let advanced_body = advanced_options_body(
+                app,
+                draft,
+                &mounted_controls,
+                &field_controls,
+                &requirements,
+                field_locked,
+                source_locked,
+                locale,
+            );
+            advanced_wrapper = advanced_wrapper
+                .push(hairline())
+                .push(container(mounted_controls.freeze(advanced_body)).padding([14, 16]));
+        }
+        page_sections =
+            page_sections.push(container(advanced_wrapper).width(Fill).style(theme::card));
     }
-    page_sections = page_sections.push(container(advanced_wrapper).width(Fill).style(theme::card));
 
     editor_page_shell(header, page_sections)
 }
@@ -444,6 +474,7 @@ fn scenario_cards<'a>(
         .on_press_maybe((!locked).then_some(Message::ConnectionSourceChanged(source)))
     };
 
+    let sai_selected = active == ConnectionSource::SaiCluster;
     let manual_selected = active == ConnectionSource::Manual;
     let import_selected = matches!(
         active,
@@ -459,7 +490,15 @@ fn scenario_cards<'a>(
     row![
         card_btn(
             ConnectionSource::SaiCluster,
-            sai_micro_badge(),
+            icon(
+                Icon::SaiMark,
+                17.0,
+                if sai_selected {
+                    IconTone::Accent
+                } else {
+                    IconTone::Secondary
+                },
+            ),
             match locale {
                 Locale::English => "SAI Parallel Storage",
                 Locale::Chinese => "SAI 超算存储",
@@ -506,7 +545,7 @@ fn scenario_cards<'a>(
             },
             match locale {
                 Locale::English => "Link one SSH host or batch import configs",
-                Locale::Chinese => "关联单个 SSH Host 或从配置批量导入",
+                Locale::Chinese => "关联单个 SSH Host 或从配置文件批量导入",
             },
         ),
     ]
@@ -961,7 +1000,7 @@ fn auth_credential_inputs<'a>(
                 controls
                     .secret(
                         locale.text(TextKey::Password),
-                        locale.text(if requirements.password {
+                        locale.text(if requirements.password && !source_locked {
                             TextKey::PasswordRequired
                         } else {
                             TextKey::Optional
@@ -969,7 +1008,7 @@ fn auth_credential_inputs<'a>(
                         &draft.password,
                         draft.preserved_secret_state(CredentialKind::Password),
                         CredentialKind::Password,
-                        requirements.password,
+                        requirements.password && !source_locked,
                     )
                     .into(),
             ),
@@ -981,7 +1020,7 @@ fn auth_credential_inputs<'a>(
                         ConnectionField::KeyFile,
                         Message::BrowsePrivateKey,
                         locale.text(TextKey::Browse),
-                        requirements.key_file,
+                        requirements.key_file && !source_locked,
                     ),
                     controls.secret(
                         locale.text(TextKey::KeyPassphrase),
@@ -1374,6 +1413,7 @@ fn advanced_options_body<'a>(
                     Locale::Chinese => "登录时自动挂载",
                 })
                 .on_toggle_maybe((!field_locked).then_some(Message::ConnectionStartupChanged))
+                .style(theme::toggler_style)
                 .into()
         };
 

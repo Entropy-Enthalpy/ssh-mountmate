@@ -48,7 +48,8 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
     // -----------------------------------------------------------------------
     // 52px single-row header bar (hard cap: <= 3 visible right actions)
     // -----------------------------------------------------------------------
-    let brand_logo = container(sai_mountmate_logo(22.0))
+    let dark = app.is_dark_theme();
+    let brand_logo = container(sai_mountmate_logo(22.0, dark))
         .width(Length::Fixed(28.0))
         .height(Length::Fixed(28.0))
         .center_x(Length::Fixed(28.0))
@@ -78,7 +79,7 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
     let show_search_input = !reordering
         && (app.servers.len() >= 4 || app.ui.search_expanded || !app.connection_search.is_empty());
 
-    let search_control: Element<'_, Message> = if reordering {
+    let search_control: Element<'_, Message> = if reordering || app.servers.is_empty() {
         Space::new().width(0).into()
     } else if show_search_input {
         let mut box_row = row![
@@ -191,7 +192,7 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
     // Main drive list or first-run empty state
     // -----------------------------------------------------------------------
     let list_body: Element<'_, Message> = if app.servers.is_empty() {
-        empty_state(locale, can_add)
+        empty_state(locale, can_add, dark)
     } else {
         let visible = visible_connections(
             &app.servers,
@@ -885,6 +886,7 @@ fn single_mount_card<'a>(
         mounted,
         error.is_some() || unavailable,
         tone,
+        app.is_dark_theme(),
     );
 
     let mut title_row = row![
@@ -1542,6 +1544,7 @@ fn cluster_directory_row<'a>(
         mounted,
         error.is_some() || unavailable,
         tone,
+        app.is_dark_theme(),
     );
 
     let mut title_row = row![text(dir_title).size(14).font(theme::font_semibold())]

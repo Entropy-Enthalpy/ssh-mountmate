@@ -12,7 +12,9 @@ use iced::{Color, ContentFit, Element, Length, Theme};
 use super::theme::tokens;
 
 const SAI_MOUNTMATE_LOGO_SVG: &[u8] = include_bytes!("sai-mountmate-logo.svg");
+const SAI_MOUNTMATE_LOGO_DARK_SVG: &[u8] = include_bytes!("sai-mountmate-logo-dark.svg");
 const SAI_MARK_SVG: &[u8] = include_bytes!("sai-mark.svg");
+const SAI_MARK_DARK_SVG: &[u8] = include_bytes!("sai-mark-dark.svg");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Icon {
@@ -43,6 +45,7 @@ pub(crate) enum Icon {
     HardDrive,
     Shield,
     Import,
+    SaiMark,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,7 +63,7 @@ pub(crate) enum IconTone {
 
 impl Icon {
     #[cfg(test)]
-    const ALL: [Self; 27] = [
+    const ALL: [Self; 28] = [
         Self::ServerStack,
         Self::FolderOpen,
         Self::Eject,
@@ -88,6 +91,7 @@ impl Icon {
         Self::HardDrive,
         Self::Shield,
         Self::Import,
+        Self::SaiMark,
     ];
 
     const fn svg_bytes(self) -> &'static [u8] {
@@ -119,6 +123,7 @@ impl Icon {
             Self::HardDrive => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none" stroke="black" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 12h13v3.5a1.5 1.5 0 0 1-1.5 1.5H5a1.5 1.5 0 0 1-1.5-1.5V12Z"/><path d="M3.5 12 5.4 4.8A1.5 1.5 0 0 1 6.85 3.7h6.3a1.5 1.5 0 0 1 1.45 1.1L16.5 12"/><circle cx="13.5" cy="14.5" r="0.85" fill="black" stroke="none"/></svg>"#,
             Self::Shield => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none" stroke="black" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M10 3 4.2 5.4v4.3c0 3.6 2.5 6.4 5.8 7.3 3.3-.9 5.8-3.7 5.8-7.3V5.4L10 3Z"/></svg>"#,
             Self::Import => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none" stroke="black" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M10 3.5v8.8m0 0-2.8-2.8M10 12.3l2.8-2.8"/><path d="M3.8 13.5v2a1.5 1.5 0 0 0 1.5 1.5h9.4a1.5 1.5 0 0 0 1.5-1.5v-2"/></svg>"#,
+            Self::SaiMark => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none" stroke="black" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="10" cy="10" rx="7.2" ry="3.1"/><ellipse cx="10" cy="10" rx="7.2" ry="3.1" transform="rotate(60 10 10)"/><ellipse cx="10" cy="10" rx="7.2" ry="3.1" transform="rotate(-60 10 10)"/><circle cx="10" cy="10" r="1.45" fill="black" stroke="none"/></svg>"#,
         }
     }
 }
@@ -152,16 +157,26 @@ pub(crate) fn icon<'a, M: 'a>(kind: Icon, size: f32, tone: IconTone) -> Element<
         .into()
 }
 
-pub(crate) fn sai_mountmate_logo<'a, M: 'a>(size: f32) -> Element<'a, M> {
-    svg(svg::Handle::from_memory(SAI_MOUNTMATE_LOGO_SVG))
+pub(crate) fn sai_mountmate_logo<'a, M: 'a>(size: f32, dark: bool) -> Element<'a, M> {
+    let bytes = if dark {
+        SAI_MOUNTMATE_LOGO_DARK_SVG
+    } else {
+        SAI_MOUNTMATE_LOGO_SVG
+    };
+    svg(svg::Handle::from_memory(bytes))
         .width(Length::Fixed(size))
         .height(Length::Fixed(size))
         .content_fit(ContentFit::Contain)
         .into()
 }
 
-pub(crate) fn sai_mark<'a, M: 'a>(size: f32) -> Element<'a, M> {
-    svg(svg::Handle::from_memory(SAI_MARK_SVG))
+pub(crate) fn sai_mark<'a, M: 'a>(size: f32, dark: bool) -> Element<'a, M> {
+    let bytes = if dark {
+        SAI_MARK_DARK_SVG
+    } else {
+        SAI_MARK_SVG
+    };
+    svg(svg::Handle::from_memory(bytes))
         .width(Length::Fixed(size))
         .height(Length::Fixed(size))
         .content_fit(ContentFit::Contain)
@@ -200,7 +215,12 @@ mod tests {
 
     #[test]
     fn brand_svgs_are_self_contained_vectors() {
-        for bytes in [SAI_MOUNTMATE_LOGO_SVG, SAI_MARK_SVG] {
+        for bytes in [
+            SAI_MOUNTMATE_LOGO_SVG,
+            SAI_MOUNTMATE_LOGO_DARK_SVG,
+            SAI_MARK_SVG,
+            SAI_MARK_DARK_SVG,
+        ] {
             let svg_str = std::str::from_utf8(bytes).expect("valid utf-8 brand svg");
             assert!(svg_str.starts_with("<svg "));
             assert!(svg_str.ends_with("</svg>"));

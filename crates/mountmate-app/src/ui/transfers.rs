@@ -5,9 +5,7 @@
 
 use std::path::Path;
 
-use iced::widget::{
-    Space, button, column, container, progress_bar, row, scrollable, text, tooltip,
-};
+use iced::widget::{button, column, container, progress_bar, row, scrollable, text, tooltip};
 use iced::{Center, Element, Fill, Length, window};
 use mountmate_core::process::MountStatus;
 use mountmate_core::transfer::TransferSnapshot;
@@ -559,10 +557,10 @@ pub(crate) fn popup_view(app: &App, window: window::Id) -> Element<'_, Message> 
                 IconTone::Accent
             },
         ),
-        text(locale.text(TextKey::FileTransfer))
-            .size(14)
-            .font(theme::font_semibold()),
-        Space::new().width(Fill),
+        text(summary)
+            .size(13)
+            .font(theme::font_semibold())
+            .width(Fill),
         button(
             row![
                 text(if app.transfer_popup_expanded {
@@ -587,17 +585,12 @@ pub(crate) fn popup_view(app: &App, window: window::Id) -> Element<'_, Message> 
         .padding([4, 8])
         .style(theme::button_ghost)
         .on_press(Message::TogglePopupDetails),
-        button(icon(Icon::Close, 14.0, IconTone::Secondary))
-            .padding([5, 6])
-            .style(theme::button_ghost)
-            .on_press(Message::ClosePopup(window)),
     ]
-    .spacing(6)
+    .spacing(8)
     .align_y(Center);
 
     let mut content = column![
         header,
-        text(summary).size(13).font(theme::font_medium()),
         progress_bar(0.0..=100.0, bar_percent)
             .girth(Length::Fixed(3.0))
             .style(move |t| theme::progress_thin(t, tone)),
