@@ -5,11 +5,14 @@
 
 use std::path::Path;
 
-use iced::widget::{button, column, container, progress_bar, row, scrollable, text, tooltip};
-use iced::{Center, Element, Fill, Length, window};
+use iced::widget::{
+    Space, button, column, container, mouse_area, progress_bar, row, scrollable, text, tooltip,
+};
+use iced::{Center, Element, Fill, Length, mouse, window};
 use mountmate_core::process::MountStatus;
 use mountmate_core::transfer::TransferSnapshot;
 
+use super::UiMessage;
 use super::components::{hairline, top_bar};
 use super::svg_icons::{Icon, IconTone, icon};
 use super::theme::{self, ProgressTone};
@@ -426,18 +429,33 @@ pub(crate) fn popup_view(app: &App, window: window::Id) -> Element<'_, Message> 
     if app.transfer_popup != Some(window) {
         return container(
             row![
-                icon(Icon::Check, 16.0, IconTone::Success),
-                text(locale.text(TextKey::TransferCompleted))
-                    .size(14)
-                    .font(theme::font_medium()),
+                mouse_area(
+                    container(
+                        row![
+                            icon(Icon::Check, 16.0, IconTone::Success),
+                            text(locale.text(TextKey::TransferCompleted))
+                                .size(13)
+                                .font(theme::font_medium()),
+                        ]
+                        .spacing(8)
+                        .align_y(Center),
+                    )
+                    .width(Fill),
+                )
+                .on_press(Message::Ui(UiMessage::DragTransferPopup(window)))
+                .interaction(mouse::Interaction::Grab),
+                button(icon(Icon::Close, 13.0, IconTone::Secondary))
+                    .padding([4, 6])
+                    .style(theme::button_ghost)
+                    .on_press(Message::CloseRequested(window)),
             ]
             .spacing(8)
             .align_y(Center),
         )
-        .padding(16)
+        .padding([12, 14])
         .width(Fill)
         .height(Fill)
-        .style(theme::canvas)
+        .style(theme::popup_window_frame)
         .into();
     }
 
@@ -481,6 +499,11 @@ pub(crate) fn popup_view(app: &App, window: window::Id) -> Element<'_, Message> 
             .iter()
             .map(|server| app.mount_feedback.snapshot(&server.id)),
     );
+    let has_byte_progress = !active.is_empty()
+        && !totals.out_of_space
+        && totals.errors == 0
+        && totals.progress_available
+        && totals.total_bytes > 0;
     let summary = if totals.out_of_space {
         match locale {
             Locale::English => "Local cache space is full".into(),
@@ -488,6 +511,11 @@ pub(crate) fn popup_view(app: &App, window: window::Id) -> Element<'_, Message> 
         }
     } else if active.is_empty() && has_read_error {
         locale.text(TextKey::TransferStateUnavailable).into()
+    } else if has_byte_progress {
+        match locale {
+            Locale::English => format!("Writing back {} file(s)", totals.pending_files),
+            Locale::Chinese => format!("正在写回 {} 个文件", totals.pending_files),
+        }
     } else {
         popup_transfer_summary(locale, &totals, active.len())
     };
@@ -514,7 +542,7 @@ pub(crate) fn popup_view(app: &App, window: window::Id) -> Element<'_, Message> 
                                 .to_string_lossy();
                             format!(
                                 "{} · {}/s",
-                                filename,
+                                compact_filename(&filename, 26),
                                 format_bytes(file.speed.max(0.0) as u64)
                             )
                         })
@@ -547,20 +575,30 @@ pub(crate) fn popup_view(app: &App, window: window::Id) -> Element<'_, Message> 
         ProgressTone::Normal
     };
 
+    let drag_title = mouse_area(
+        container(
+            row![
+                icon(
+                    Icon::DirectTransfer,
+                    15.0,
+                    if tone == ProgressTone::Danger {
+                        IconTone::Danger
+                    } else {
+                        IconTone::Accent
+                    },
+                ),
+                text(summary).size(13).font(theme::font_semibold()),
+            ]
+            .spacing(8)
+            .align_y(Center),
+        )
+        .width(Fill),
+    )
+    .on_press(Message::Ui(UiMessage::DragTransferPopup(window)))
+    .interaction(mouse::Interaction::Grab);
+
     let header = row![
-        icon(
-            Icon::DirectTransfer,
-            16.0,
-            if tone == ProgressTone::Danger {
-                IconTone::Danger
-            } else {
-                IconTone::Accent
-            },
-        ),
-        text(summary)
-            .size(13)
-            .font(theme::font_semibold())
-            .width(Fill),
+        drag_title,
         button(
             row![
                 text(if app.transfer_popup_expanded {
@@ -585,18 +623,38 @@ pub(crate) fn popup_view(app: &App, window: window::Id) -> Element<'_, Message> 
         .padding([4, 8])
         .style(theme::button_ghost)
         .on_press(Message::TogglePopupDetails),
+        button(icon(Icon::Close, 13.0, IconTone::Secondary))
+            .padding([4, 6])
+            .style(theme::button_ghost)
+            .on_press(Message::CloseRequested(window)),
     ]
-    .spacing(8)
+    .spacing(4)
     .align_y(Center);
 
-    let mut content = column![
-        header,
-        progress_bar(0.0..=100.0, bar_percent)
-            .girth(Length::Fixed(3.0))
-            .style(move |t| theme::progress_thin(t, tone)),
-        text(current_file).size(12).style(theme::text_secondary),
-    ]
-    .spacing(8);
+    let mut content = column![header].spacing(6);
+    if has_byte_progress {
+        let byte_summary = format!(
+            "{} / {}",
+            format_bytes(totals.transferred_bytes),
+            format_bytes(totals.total_bytes)
+        );
+        let percent_label = format!("{}%", totals.percentage.round() as u8);
+        content = content.push(
+            row![
+                text(byte_summary).size(12).style(theme::text_secondary),
+                Space::new().width(Fill),
+                text(percent_label).size(12).style(theme::text_muted),
+            ]
+            .align_y(Center),
+        );
+    }
+    content = content
+        .push(
+            progress_bar(0.0..=100.0, bar_percent)
+                .girth(Length::Fixed(4.0))
+                .style(move |t| theme::progress_thin(t, tone)),
+        )
+        .push(text(current_file).size(12).style(theme::text_muted));
 
     if app.transfer_popup_expanded {
         let mut details = column![].spacing(8);
@@ -613,9 +671,36 @@ pub(crate) fn popup_view(app: &App, window: window::Id) -> Element<'_, Message> 
     }
 
     container(content)
-        .padding(14)
+        .padding([12, 14])
         .width(Fill)
         .height(Fill)
-        .style(theme::canvas)
+        .style(theme::popup_window_frame)
         .into()
+}
+
+fn compact_filename(name: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = name.chars().collect();
+    if chars.len() <= max_chars || max_chars < 10 {
+        return name.to_owned();
+    }
+    let tail = (max_chars / 3).max(6);
+    let head = max_chars.saturating_sub(tail + 1);
+    let prefix: String = chars[..head].iter().collect();
+    let suffix: String = chars[chars.len() - tail..].iter().collect();
+    format!("{prefix}…{suffix}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compact_filename;
+
+    #[test]
+    fn compact_filename_keeps_short_names_and_ellipsizes_long_ones() {
+        assert_eq!(compact_filename("spectrum-series.bin", 26), "spectrum-series.bin");
+        let long = "generated-ec4d041e-8d7f-404c-a87a-b1ea81b90c58.png";
+        let compact = compact_filename(long, 26);
+        assert_eq!(compact.chars().count(), 26);
+        assert!(compact.starts_with("generated-ec4d0"));
+        assert!(compact.ends_with("0c58.png"));
+    }
 }

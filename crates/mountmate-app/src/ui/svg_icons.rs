@@ -147,14 +147,23 @@ fn tone_color(theme: &Theme, tone: IconTone) -> Color {
 }
 
 pub(crate) fn icon<'a, M: 'a>(kind: Icon, size: f32, tone: IconTone) -> Element<'a, M> {
-    svg(svg::Handle::from_memory(kind.svg_bytes()))
+    let disabled = matches!(tone, IconTone::Disabled);
+    let widget = svg(svg::Handle::from_memory(kind.svg_bytes()))
         .width(Length::Fixed(size))
         .height(Length::Fixed(size))
         .content_fit(ContentFit::Contain)
-        .style(move |theme, _status| svg::Style {
-            color: Some(tone_color(theme, tone)),
-        })
-        .into()
+        .style(move |theme, _status| {
+            let mut color = tone_color(theme, tone);
+            if disabled {
+                color.a = 1.0;
+            }
+            svg::Style { color: Some(color) }
+        });
+    if disabled {
+        widget.opacity(0.62).into()
+    } else {
+        widget.into()
+    }
 }
 
 pub(crate) fn sai_mountmate_logo<'a, M: 'a>(size: f32, dark: bool) -> Element<'a, M> {

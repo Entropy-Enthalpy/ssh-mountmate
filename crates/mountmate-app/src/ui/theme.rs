@@ -338,7 +338,7 @@ pub(crate) fn button_ghost(theme: &Theme, status: button::Status) -> button::Sty
         button::Status::Active => (None, t.ink_secondary),
         button::Status::Hovered => (Some(Background::Color(t.hover_tint)), t.ink_primary),
         button::Status::Pressed => (Some(Background::Color(t.pressed_tint)), t.ink_primary),
-        button::Status::Disabled => (None, with_alpha(t.ink_muted, 0.45)),
+        button::Status::Disabled => (None, with_alpha(t.ink_muted, 0.62)),
     };
     button::Style {
         background: bg,
@@ -359,7 +359,7 @@ pub(crate) fn button_menu_item(theme: &Theme, status: button::Status) -> button:
         button::Status::Active => (None, t.ink_primary),
         button::Status::Hovered => (Some(Background::Color(t.hover_tint)), t.ink_primary),
         button::Status::Pressed => (Some(Background::Color(t.pressed_tint)), t.ink_primary),
-        button::Status::Disabled => (None, with_alpha(t.ink_muted, 0.45)),
+        button::Status::Disabled => (None, with_alpha(t.ink_muted, 0.62)),
     };
     button::Style {
         background: bg,
@@ -383,7 +383,7 @@ pub(crate) fn button_destructive(theme: &Theme, status: button::Status) -> butto
             Some(Background::Color(with_alpha(t.danger, 0.22))),
             t.danger,
         ),
-        button::Status::Disabled => (None, with_alpha(t.danger, 0.4)),
+        button::Status::Disabled => (None, with_alpha(t.ink_muted, 0.62)),
     };
     button::Style {
         background: bg,
@@ -483,7 +483,7 @@ pub(crate) fn button_segment(
         button::Status::Active => (None, t.ink_secondary),
         button::Status::Hovered => (Some(Background::Color(t.hover_tint)), t.ink_primary),
         button::Status::Pressed => (Some(Background::Color(t.pressed_tint)), t.ink_primary),
-        button::Status::Disabled => (None, with_alpha(t.ink_muted, 0.45)),
+        button::Status::Disabled => (None, with_alpha(t.ink_muted, 0.62)),
     };
     button::Style {
         background: bg,
@@ -550,7 +550,7 @@ pub(crate) fn button_sidebar_item(
             button::Status::Active => (None, t.ink_primary),
             button::Status::Hovered => (Some(Background::Color(t.hover_tint)), t.ink_primary),
             button::Status::Pressed => (Some(Background::Color(t.pressed_tint)), t.ink_primary),
-            button::Status::Disabled => (None, with_alpha(t.ink_muted, 0.45)),
+            button::Status::Disabled => (None, with_alpha(t.ink_muted, 0.62)),
         }
     };
     button::Style {
@@ -665,6 +665,21 @@ pub(crate) fn sidebar(theme: &Theme) -> container::Style {
     container::Style::default()
         .background(t.sidebar)
         .color(t.ink_primary)
+}
+
+pub(crate) fn popup_window_frame(theme: &Theme) -> container::Style {
+    let t = tokens(theme);
+    container::Style {
+        background: Some(Background::Color(t.surface)),
+        text_color: Some(t.ink_primary),
+        border: Border {
+            color: t.border_strong,
+            width: 1.0,
+            radius: 0.0.into(),
+        },
+        shadow: Shadow::default(),
+        snap: true,
+    }
 }
 
 pub(crate) fn popover_menu(theme: &Theme) -> container::Style {
@@ -898,7 +913,11 @@ pub(crate) fn input(theme: &Theme, status: text_input::Status) -> text_input::St
             radius: 8.0.into(),
         },
         icon: t.ink_secondary,
-        placeholder: t.ink_secondary,
+        placeholder: if matches!(status, text_input::Status::Disabled) {
+            with_alpha(t.ink_muted, 0.65)
+        } else {
+            t.ink_secondary
+        },
         value: if matches!(status, text_input::Status::Disabled) {
             t.ink_muted
         } else {
@@ -982,8 +1001,13 @@ pub(crate) fn progress_thin(theme: &Theme, tone: ProgressTone) -> progress_bar::
         ProgressTone::Warning => t.warning,
         ProgressTone::Danger => t.danger,
     };
+    let track = if t.dark {
+        t.subtle
+    } else {
+        Color::from_rgb8(220, 223, 230)
+    };
     progress_bar::Style {
-        background: Background::Color(t.subtle),
+        background: Background::Color(track),
         bar: Background::Color(fill),
         border: Border {
             color: Color::TRANSPARENT,

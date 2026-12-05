@@ -201,21 +201,14 @@ fn quota_bar_with_soft_limit<'a>(
     .into()
 }
 
-/// Single-line capacity metadata with inline 96px bar, Lustre soft-limit
-/// vertical divider, and hover tooltip for quota snapshot / soft-limit notes.
+/// Capacity metadata with a fixed-width bar separated cleanly from the path so
+/// narrow windows never crush the progress bar or clip tooltip triggers.
 pub(crate) fn capacity_strip<'a>(
     prefix: Option<String>,
     capacity: Option<&CapacityInfo>,
     checking: bool,
     locale: Locale,
 ) -> Element<'a, Message> {
-    let mut parts = Vec::new();
-    if let Some(prefix) = prefix
-        && !prefix.is_empty()
-    {
-        parts.push(prefix);
-    }
-
     let (percentage, soft_percent, usage_label, info_tip) = if let Some(cap) = capacity {
         let pct = quota_usage_percent(cap.used, cap.total);
         let soft_pct = cap.soft_limit_percent();
@@ -264,37 +257,40 @@ pub(crate) fn capacity_strip<'a>(
         (None, None, String::new(), None)
     };
 
-    if !usage_label.is_empty() {
-        parts.push(usage_label);
-    }
-
-    let mut summary_row = row![].spacing(8).align_y(Center);
-    if !parts.is_empty() {
-        summary_row = summary_row.push(
-            text(parts.join("  ·  "))
-                .size(12)
-                .style(theme::text_secondary),
-        );
+    let mut content = column![].spacing(4).width(Fill);
+    if let Some(prefix) = prefix
+        && !prefix.is_empty()
+    {
+        content = content.push(text(prefix).size(12).style(theme::text_muted));
     }
 
     if let Some(pct) = percentage {
         let tone =
             progress_tone_for_percent(pct, capacity.is_some_and(CapacityInfo::soft_limit_exceeded));
-        summary_row = summary_row.push(quota_bar_with_soft_limit(pct, soft_percent, tone));
+        let meter_row = row![
+            quota_bar_with_soft_limit(pct, soft_percent, tone),
+            text(usage_label).size(12).style(theme::text_secondary),
+        ]
+        .spacing(10)
+        .align_y(Center);
+        let meter: Element<'_, Message> = if let Some(tip) = info_tip {
+            tooltip(
+                meter_row,
+                container(text(tip).size(12))
+                    .padding([8, 10])
+                    .max_width(280)
+                    .style(theme::tooltip_card),
+                tooltip::Position::Top,
+            )
+            .into()
+        } else {
+            meter_row.into()
+        };
+        content = content.push(meter);
+    } else if !usage_label.is_empty() {
+        content = content.push(text(usage_label).size(12).style(theme::text_muted));
     }
 
-    if let Some(tip) = info_tip {
-        summary_row = summary_row.push(tooltip(
-            container(icon(Icon::Info, 13.0, IconTone::Muted)).padding([1, 2]),
-            container(text(tip).size(12))
-                .padding([8, 10])
-                .max_width(280)
-                .style(theme::tooltip_card),
-            tooltip::Position::Top,
-        ));
-    }
-
-    let mut content = column![summary_row].spacing(4).width(Fill);
     if let Some(inode) = capacity.and_then(|cap| cap.inode.as_ref())
         && (inode.percent >= 80 || inode.soft_limit_exceeded())
     {

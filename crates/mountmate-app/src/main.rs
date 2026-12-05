@@ -510,6 +510,36 @@ fn tray_retry_stream(deadline: &Instant) -> impl iced::futures::Stream<Item = Me
     })
 }
 
+fn connections_cursor_event(
+    event: iced::Event,
+    _status: iced::event::Status,
+    window: window::Id,
+) -> Option<Message> {
+    if let iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }) = event {
+        Some(Message::Ui(ui::UiMessage::MainCursorMoved {
+            window,
+            y: position.y,
+        }))
+    } else {
+        None
+    }
+}
+
+fn window_resize_event(
+    event: iced::Event,
+    _status: iced::event::Status,
+    window: window::Id,
+) -> Option<Message> {
+    if let iced::Event::Window(window::Event::Resized(size)) = event {
+        Some(Message::Ui(ui::UiMessage::MainWindowResized {
+            window,
+            height: size.height,
+        }))
+    } else {
+        None
+    }
+}
+
 fn editor_keyboard_event(
     event: iced::Event,
     status: iced::event::Status,
@@ -1680,6 +1710,12 @@ impl App {
                 iced::time::every(Duration::from_millis(250)).map(|_| Message::UpdateProgressTick),
             );
         }
+        subscriptions.push(iced::event::listen_with(window_resize_event));
+        if self.navigation.current() == Screen::Connections
+            && self.connection_list_mode == ConnectionListMode::Browse
+        {
+            subscriptions.push(iced::event::listen_with(connections_cursor_event));
+        }
         if matches!(
             self.navigation.current(),
             Screen::ConnectionEditor | Screen::Settings
@@ -2022,6 +2058,7 @@ impl App {
             Message::Ui(ui_message) => match ui_message {
                 ui::UiMessage::ToggleTopMenu => {
                     self.ui.expanded_row_menu = None;
+                    self.ui.row_menu_anchor_y = None;
                     self.ui.top_menu_open = !self.ui.top_menu_open;
                 }
                 ui::UiMessage::CloseMenus => self.ui.close_overlays(),
@@ -2040,9 +2077,24 @@ impl App {
                     self.ui.top_menu_open = false;
                     if self.ui.expanded_row_menu.as_deref() == Some(id.as_str()) {
                         self.ui.expanded_row_menu = None;
+                        self.ui.row_menu_anchor_y = None;
                     } else {
                         self.ui.expanded_row_menu = Some(id);
+                        self.ui.row_menu_anchor_y = self.ui.last_cursor_y;
                     }
+                }
+                ui::UiMessage::MainCursorMoved { window, y } => {
+                    if window == self.main_window {
+                        self.ui.last_cursor_y = Some(y);
+                    }
+                }
+                ui::UiMessage::MainWindowResized { window, height } => {
+                    if window == self.main_window && height > 0.0 {
+                        self.ui.main_window_height = height;
+                    }
+                }
+                ui::UiMessage::DragTransferPopup(id) => {
+                    return window::drag(id);
                 }
                 ui::UiMessage::ToggleEditorAdvanced => {
                     self.ui.editor_advanced_open = !self.ui.editor_advanced_open;
@@ -9443,7 +9495,7 @@ fn transfer_window_settings() -> window::Settings {
         visible: !cfg!(windows),
         resizable: false,
         minimizable: false,
-        decorations: true,
+        decorations: false,
         level: window::Level::AlwaysOnTop,
         ..window::Settings::default()
     };
@@ -9460,7 +9512,7 @@ fn transfer_popup_size(expanded: bool) -> Size {
     if expanded {
         Size::new(460.0, 420.0)
     } else {
-        Size::new(320.0, 148.0)
+        Size::new(356.0, 118.0)
     }
 }
 
@@ -9518,6 +9570,14 @@ fn apply_windows_titlebar_theme(hwnd: isize, dark: bool) {
     }
     #[link(name = "user32")]
     unsafe extern "system" {
+        fn GetActiveWindow() -> isize;
+        fn RedrawWindow(
+            window: isize,
+            update_rect: *const std::ffi::c_void,
+            update_region: isize,
+            flags: u32,
+        ) -> i32;
+        fn SendMessageW(window: isize, msg: u32, wparam: usize, lparam: isize) -> isize;
         fn SetWindowPos(
             window: isize,
             insert_after: isize,
@@ -9536,6 +9596,10 @@ fn apply_windows_titlebar_theme(hwnd: isize, dark: bool) {
     const SWP_NOZORDER: u32 = 0x0004;
     const SWP_NOACTIVATE: u32 = 0x0010;
     const SWP_FRAMECHANGED: u32 = 0x0020;
+    const RDW_INVALIDATE: u32 = 0x0001;
+    const RDW_UPDATENOW: u32 = 0x0100;
+    const RDW_FRAME: u32 = 0x0400;
+    const WM_NCACTIVATE: u32 = 0x0086;
 
     let enabled = i32::from(dark);
     let size = std::mem::size_of::<i32>() as u32;
@@ -9556,6 +9620,11 @@ fn apply_windows_titlebar_theme(hwnd: isize, dark: bool) {
             0,
             SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
         );
+        RedrawWindow(hwnd, std::ptr::null(), 0, RDW_FRAME | RDW_INVALIDATE | RDW_UPDATENOW);
+        if GetActiveWindow() == hwnd {
+            SendMessageW(hwnd, WM_NCACTIVATE, 0, 0);
+            SendMessageW(hwnd, WM_NCACTIVATE, 1, 0);
+        }
     }
 }
 
@@ -9621,6 +9690,10 @@ fn movable_popup_extended_style(style: isize) -> isize {
 fn configure_native_popup(window: &dyn window::Window, position: Point) {
     use window::raw_window_handle::RawWindowHandle;
 
+    #[link(name = "dwmapi")]
+    unsafe extern "system" {
+        fn DwmSetWindowAttribute(hwnd: isize, attribute: u32, value: *const i32, size: u32) -> i32;
+    }
     #[link(name = "user32")]
     unsafe extern "system" {
         fn GetWindowLongPtrW(window: isize, index: i32) -> isize;
@@ -9644,6 +9717,8 @@ fn configure_native_popup(window: &dyn window::Window, position: Point) {
         return;
     };
     let window = handle.hwnd.get();
+    const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+    const DWMWCP_ROUND: i32 = 2;
     const GWL_EXSTYLE: i32 = -20;
     const HWND_TOPMOST: isize = -1;
     const SWP_NOSIZE: u32 = 0x0001;
@@ -9656,6 +9731,13 @@ fn configure_native_popup(window: &dyn window::Window, position: Point) {
     unsafe {
         let style = GetWindowLongPtrW(window, GWL_EXSTYLE);
         SetWindowLongPtrW(window, GWL_EXSTYLE, movable_popup_extended_style(style));
+        let corner = DWMWCP_ROUND;
+        let _ = DwmSetWindowAttribute(
+            window,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &corner,
+            std::mem::size_of::<i32>() as u32,
+        );
         SetWindowPos(
             window,
             HWND_TOPMOST,
@@ -10277,7 +10359,7 @@ mod localization_tests {
         assert!(expanded.width > compact.width);
         assert!(expanded.height > compact.height);
         let settings = transfer_window_settings();
-        assert!(settings.decorations);
+        assert!(!settings.decorations);
         assert!(!settings.resizable);
 
         let totals = TransferTotals {

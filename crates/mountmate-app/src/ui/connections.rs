@@ -312,12 +312,45 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
         let popover = top_overflow_popover(app, mounted_total, transfer_badge_count, locale);
         overlay_popover(main_surface.into(), popover, 54.0, 16.0)
     } else if let Some(server) = active_row_menu_server {
-        // Render per-row overflow menu in the top-level stack so bottom rows
-        // inside the scrollable list are never clipped by the scroll viewport.
+        // Render per-row overflow menu in the top-level stack anchored to the clicked
+        // trigger button so bottom rows are never clipped and never jump to the top.
         let popover = row_overflow_popover(app, server, locale);
-        overlay_popover(main_surface.into(), popover, 72.0, 24.0)
+        let top = row_overflow_menu_top(
+            app.ui.row_menu_anchor_y,
+            app.ui.main_window_height,
+            row_overflow_menu_height(app, server),
+        );
+        overlay_popover(main_surface.into(), popover, top, 32.0)
     } else {
         main_surface.into()
+    }
+}
+
+fn row_overflow_menu_height(app: &App, server: &ServerConfig) -> f32 {
+    let has_endpoint = (!server.user.is_empty() && !server.host.is_empty())
+        || !server.host_alias.is_empty()
+        || !server.host.is_empty();
+    let header_height = if has_endpoint { 54.0 } else { 36.0 };
+    let extra_rows = usize::from(app.interactive_terminals.contains_key(&server.id))
+        + usize::from(server.mounts.is_empty());
+    header_height + 96.0 + (extra_rows as f32) * 34.0
+}
+
+fn row_overflow_menu_top(
+    anchor_y: Option<f32>,
+    window_height: f32,
+    estimated_menu_height: f32,
+) -> f32 {
+    let Some(click_y) = anchor_y else {
+        return 72.0;
+    };
+    let min_top = 56.0_f32;
+    let max_top = (window_height - estimated_menu_height - 12.0).max(min_top);
+    let below = click_y + 18.0;
+    if below <= max_top {
+        below.max(min_top)
+    } else {
+        (click_y - estimated_menu_height - 16.0).clamp(min_top, max_top)
     }
 }
 
@@ -1956,4 +1989,17 @@ fn operation_error_banner<'a>(
     .width(Fill)
     .style(theme::error_callout)
     .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::row_overflow_menu_top;
+
+    #[test]
+    fn row_overflow_menu_anchors_below_or_flips_above_trigger() {
+        assert_eq!(row_overflow_menu_top(None, 680.0, 184.0), 72.0);
+        assert_eq!(row_overflow_menu_top(Some(440.0), 680.0, 184.0), 458.0);
+        assert_eq!(row_overflow_menu_top(Some(580.0), 680.0, 184.0), 380.0);
+        assert_eq!(row_overflow_menu_top(Some(10.0), 680.0, 184.0), 56.0);
+    }
 }

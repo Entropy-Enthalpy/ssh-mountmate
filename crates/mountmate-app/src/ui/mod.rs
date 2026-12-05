@@ -11,6 +11,7 @@ pub(crate) mod svg_icons;
 pub(crate) mod theme;
 pub(crate) mod transfers;
 
+use iced::window;
 use mountmate_core::connection::ConnectionSource;
 
 use crate::{CacheMode, SettingsDraft};
@@ -102,6 +103,15 @@ pub(crate) enum UiMessage {
     ToggleSearch,
     ClearConnectionFilters,
     ToggleRowMenu(String),
+    MainCursorMoved {
+        window: window::Id,
+        y: f32,
+    },
+    MainWindowResized {
+        window: window::Id,
+        height: f32,
+    },
+    DragTransferPopup(window::Id),
     ToggleEditorAdvanced,
     SelectSettingsSection(SettingsSection),
     ToggleSettingsCustomCache,
@@ -110,19 +120,39 @@ pub(crate) enum UiMessage {
     ToggleDiagnosticLog,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct UiState {
     pub(crate) top_menu_open: bool,
     pub(crate) search_expanded: bool,
     pub(crate) expanded_row_menu: Option<String>,
+    pub(crate) last_cursor_y: Option<f32>,
+    pub(crate) row_menu_anchor_y: Option<f32>,
+    pub(crate) main_window_height: f32,
     pub(crate) editor_advanced_open: bool,
     pub(crate) settings_section: SettingsSection,
     pub(crate) settings_custom_cache_open: bool,
+}
+
+impl Default for UiState {
+    fn default() -> Self {
+        Self {
+            top_menu_open: false,
+            search_expanded: false,
+            expanded_row_menu: None,
+            last_cursor_y: None,
+            row_menu_anchor_y: None,
+            main_window_height: 680.0,
+            editor_advanced_open: false,
+            settings_section: SettingsSection::default(),
+            settings_custom_cache_open: false,
+        }
+    }
 }
 
 impl UiState {
     pub(crate) fn close_overlays(&mut self) {
         self.top_menu_open = false;
         self.expanded_row_menu = None;
+        self.row_menu_anchor_y = None;
     }
 }
