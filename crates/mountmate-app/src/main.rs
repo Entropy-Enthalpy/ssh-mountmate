@@ -6919,7 +6919,10 @@ impl App {
     }
 
     fn screen_view(&self) -> Element<'_, Message> {
-        if let Some(view) = self.directory_link.view(self.locale(), self.is_dark_theme()) {
+        if let Some(view) = self
+            .directory_link
+            .view(self.locale(), self.is_dark_theme())
+        {
             if self.directory_link.editor_login().is_some() {
                 return column![view.map(Message::DirectoryLink), self.navigation_view()].into();
             }

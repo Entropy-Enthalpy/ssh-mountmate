@@ -93,10 +93,8 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
                         != PreservedSecretState::Absent)
         }
     };
-    let can_save = !app.editor_saving
-        && !app.editor.sai.in_progress()
-        && mountpoint_allows_save
-        && form_ready;
+    let can_save =
+        !app.editor_saving && !app.editor.sai.in_progress() && mountpoint_allows_save && form_ready;
 
     let header = top_bar(
         row![
