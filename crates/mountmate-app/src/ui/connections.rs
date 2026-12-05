@@ -58,7 +58,7 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
     let mut left_header = row![
         brand_logo,
         text(APP_NAME).size(15).font(theme::font_semibold()),
-        text("by SAI").size(11).style(theme::text_muted),
+        text("by SAI").size(12).style(theme::text_muted),
     ]
     .spacing(8)
     .align_y(Center);

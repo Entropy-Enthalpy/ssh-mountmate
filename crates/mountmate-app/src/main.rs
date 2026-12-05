@@ -408,6 +408,11 @@ fn run() -> Result<(), String> {
                 update_health,
             };
             iced::daemon(move || App::new(bootstrap.clone()), App::update, App::view)
+                .settings(iced::Settings {
+                    default_font: ui::theme::ui_font(),
+                    default_text_size: iced::Pixels(14.0),
+                    ..iced::Settings::default()
+                })
                 .title(App::title)
                 .theme(App::theme)
                 .scale_factor(|app, _window| app.effective_font_scale().factor())
@@ -7637,12 +7642,13 @@ impl ConnectionEditorControls {
                     )
                     .style(ui::theme::input)
                     .width(Fill),
-                button(browse_label)
+                button(text(browse_label).size(13))
                     .padding([7, 12])
                     .style(ui::theme::button_secondary)
                     .on_press_maybe((!self.locked).then_some(browse)),
             ]
-            .spacing(8),
+            .spacing(8)
+            .align_y(Center),
         ]
         .spacing(5)
         .width(Fill)

@@ -484,10 +484,10 @@ pub(crate) fn empty_state<'a>(locale: Locale, can_add: bool) -> Element<'a, Mess
     };
     let subtitle = match locale {
         Locale::English => {
-            "One-click access to SAI compute-cluster workspaces alongside any Linux or SSH server."
+            "One-click access to SAI parallel storage workspaces alongside any Linux or SSH server."
         }
         Locale::Chinese => {
-            "一键挂载 SAI 并行存储工作区，与计算节点共享海量算例与数据，同时完整支持任意 Linux / SSH 服务器。"
+            "一键挂载 SAI 并行存储工作区，与计算节点共享算例数据，同时支持任意 Linux / SSH 服务器。"
         }
     };
     let empty_note = locale.text(TextKey::NoSavedConnections);
@@ -519,8 +519,14 @@ pub(crate) fn empty_state<'a>(locale: Locale, can_add: bool) -> Element<'a, Mess
         column![
             emblem,
             Space::new().height(6),
-            text(headline).size(20).font(theme::font_semibold()),
-            text(subtitle).size(13).style(theme::text_secondary),
+            text(headline)
+                .size(20)
+                .font(theme::font_semibold())
+                .align_x(Center),
+            text(subtitle)
+                .size(13)
+                .style(theme::text_secondary)
+                .align_x(Center),
             Space::new().height(10),
             row![
                 button(
@@ -583,12 +589,13 @@ pub(crate) fn empty_state<'a>(locale: Locale, can_add: bool) -> Element<'a, Mess
             ))),
             Space::new().height(6),
             text(format!("{empty_note} · {foot_note}"))
-                .size(11)
-                .style(theme::text_muted),
+                .size(12)
+                .style(theme::text_muted)
+                .align_x(Center),
         ]
         .spacing(10)
         .align_x(Center)
-        .max_width(580),
+        .max_width(620),
     )
     .padding([42, 24])
     .width(Fill)

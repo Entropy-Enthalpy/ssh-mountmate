@@ -433,7 +433,7 @@ fn scenario_cards<'a>(
                 row![leading, text(title).size(13).font(theme::font_semibold())]
                     .spacing(8)
                     .align_y(Center),
-                text(desc).size(11).style(theme::text_secondary),
+                text(desc).size(12).style(theme::text_secondary),
             ]
             .spacing(5)
             .width(Fill),
@@ -465,10 +465,8 @@ fn scenario_cards<'a>(
                 Locale::Chinese => "SAI 超算存储",
             },
             match locale {
-                Locale::English => {
-                    "One-click SAI sign-in for cluster workspaces shared with compute nodes"
-                }
-                Locale::Chinese => "浏览器一键授权登录，直选并行存储工作目录，与计算节点共享读写",
+                Locale::English => "One-click SAI sign-in for shared compute storage",
+                Locale::Chinese => "浏览器一键登录，直选并行存储目录",
             },
         ),
         card_btn(
@@ -487,8 +485,8 @@ fn scenario_cards<'a>(
                 Locale::Chinese => "SSH / SFTP 服务器",
             },
             match locale {
-                Locale::English => "Mount any Linux server directory with host, user & key",
-                Locale::Chinese => "填写主机地址、账号与私钥或密码，挂载任意 Linux 目录",
+                Locale::English => "Mount any Linux server by host & key",
+                Locale::Chinese => "填写主机与凭据，挂载任意 Linux 目录",
             },
         ),
         card_btn(
@@ -507,10 +505,8 @@ fn scenario_cards<'a>(
                 Locale::Chinese => "导入 SSH 配置",
             },
             match locale {
-                Locale::English => {
-                    "Link a single SSH host or batch import from ~/.ssh/config or JSON"
-                }
-                Locale::Chinese => "关联单个 SSH Host（可自选挂载点）或从配置批量导入",
+                Locale::English => "Link one SSH host or batch import configs",
+                Locale::Chinese => "关联单个 SSH Host 或从配置批量导入",
             },
         ),
     ]
@@ -673,15 +669,18 @@ fn ssh_config_picker_card<'a>(
                 ConnectionField::SshConfigPath,
                 path_required,
             ),
-            button(locale.text(TextKey::Browse))
+            button(text(locale.text(TextKey::Browse)).size(13))
                 .padding([7, 12])
                 .style(theme::button_secondary)
                 .on_press_maybe((!locked).then_some(Message::BrowseSshConfig)),
-            button(if app.editor.import_loading {
-                locale.text(TextKey::Loading)
-            } else {
-                locale.text(TextKey::Load)
-            })
+            button(
+                text(if app.editor.import_loading {
+                    locale.text(TextKey::Loading)
+                } else {
+                    locale.text(TextKey::Load)
+                })
+                .size(13),
+            )
             .padding([7, 12])
             .style(theme::button_secondary)
             .on_press_maybe(
@@ -775,15 +774,18 @@ fn batch_import_body<'a>(
             ConnectionField::SshConfigPath,
             path_required,
         ),
-        button(locale.text(TextKey::Browse))
+        button(text(locale.text(TextKey::Browse)).size(13))
             .padding([7, 12])
             .style(theme::button_secondary)
             .on_press_maybe((!locked).then_some(Message::BrowseBatchImport)),
-        button(if app.editor.import_loading {
-            locale.text(TextKey::Loading)
-        } else {
-            locale.text(TextKey::Load)
-        })
+        button(
+            text(if app.editor.import_loading {
+                locale.text(TextKey::Loading)
+            } else {
+                locale.text(TextKey::Load)
+            })
+            .size(13),
+        )
         .padding([7, 12])
         .style(theme::button_secondary)
         .on_press_maybe(

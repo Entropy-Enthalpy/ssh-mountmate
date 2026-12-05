@@ -12,15 +12,15 @@ const LIGHT_SURFACE: Color = Color::WHITE;
 const LIGHT_SUBTLE: Color = Color::from_rgb(239.0 / 255.0, 239.0 / 255.0, 244.0 / 255.0);
 const LIGHT_SIDEBAR: Color = Color::from_rgb(236.0 / 255.0, 236.0 / 255.0, 240.0 / 255.0);
 const LIGHT_INK_PRIMARY: Color = Color::from_rgb(29.0 / 255.0, 29.0 / 255.0, 31.0 / 255.0);
-const LIGHT_INK_SECONDARY: Color = Color::from_rgb(110.0 / 255.0, 110.0 / 255.0, 115.0 / 255.0);
-const LIGHT_INK_MUTED: Color = Color::from_rgb(118.0 / 255.0, 118.0 / 255.0, 123.0 / 255.0);
+const LIGHT_INK_SECONDARY: Color = Color::from_rgb(88.0 / 255.0, 88.0 / 255.0, 94.0 / 255.0);
+const LIGHT_INK_MUTED: Color = Color::from_rgb(112.0 / 255.0, 112.0 / 255.0, 118.0 / 255.0);
 
 const DARK_SURFACE: Color = Color::from_rgb(28.0 / 255.0, 30.0 / 255.0, 34.0 / 255.0);
 const DARK_SUBTLE: Color = Color::from_rgb(38.0 / 255.0, 41.0 / 255.0, 48.0 / 255.0);
 const DARK_SIDEBAR: Color = Color::from_rgb(24.0 / 255.0, 26.0 / 255.0, 30.0 / 255.0);
 const DARK_INK_PRIMARY: Color = Color::from_rgb(245.0 / 255.0, 245.0 / 255.0, 247.0 / 255.0);
-const DARK_INK_SECONDARY: Color = Color::from_rgb(152.0 / 255.0, 152.0 / 255.0, 157.0 / 255.0);
-const DARK_INK_MUTED: Color = Color::from_rgb(138.0 / 255.0, 138.0 / 255.0, 144.0 / 255.0);
+const DARK_INK_SECONDARY: Color = Color::from_rgb(168.0 / 255.0, 168.0 / 255.0, 176.0 / 255.0);
+const DARK_INK_MUTED: Color = Color::from_rgb(142.0 / 255.0, 142.0 / 255.0, 150.0 / 255.0);
 
 const LIGHT_SUCCESS: Color = Color::from_rgb(28.0 / 255.0, 128.0 / 255.0, 52.0 / 255.0);
 const DARK_SUCCESS: Color = Color::from_rgb(48.0 / 255.0, 209.0 / 255.0, 88.0 / 255.0);
@@ -59,22 +59,50 @@ pub(crate) enum ProgressTone {
     Danger,
 }
 
+/// Platform-native UI font that covers both Latin and Simplified Chinese
+/// cleanly so `cosmic-text` never cascades into mismatched fallback faces.
+pub(crate) fn ui_font() -> Font {
+    #[cfg(target_os = "windows")]
+    {
+        Font::with_name("Microsoft YaHei UI")
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Font::with_name("PingFang SC")
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        Font::DEFAULT
+    }
+}
+
 pub(crate) fn font_semibold() -> Font {
     Font {
+        // Microsoft YaHei UI ships Regular (400) and Bold (700); requesting 600
+        // causes cosmic-text on Windows to skip YaHei and fall back to Yu Gothic.
+        #[cfg(target_os = "windows")]
+        weight: font::Weight::Bold,
+        #[cfg(not(target_os = "windows"))]
         weight: font::Weight::Semibold,
-        ..Font::DEFAULT
+        ..ui_font()
     }
 }
 
 pub(crate) fn font_medium() -> Font {
     Font {
+        #[cfg(target_os = "windows")]
+        weight: font::Weight::Normal,
+        #[cfg(not(target_os = "windows"))]
         weight: font::Weight::Medium,
-        ..Font::DEFAULT
+        ..ui_font()
     }
 }
 
 pub(crate) fn font_mono_semibold() -> Font {
     Font {
+        #[cfg(target_os = "windows")]
+        weight: font::Weight::Bold,
+        #[cfg(not(target_os = "windows"))]
         weight: font::Weight::Semibold,
         ..Font::MONOSPACE
     }
@@ -83,7 +111,7 @@ pub(crate) fn font_mono_semibold() -> Font {
 pub(crate) fn accent_swatch_color(accent: AccentColor, dark: bool) -> Color {
     match (accent, dark) {
         (AccentColor::Blue | AccentColor::Custom, false) => Color::from_rgb8(0, 102, 204),
-        (AccentColor::Blue | AccentColor::Custom, true) => Color::from_rgb8(41, 151, 255),
+        (AccentColor::Blue | AccentColor::Custom, true) => Color::from_rgb8(0, 113, 227),
         (AccentColor::Green, false) => Color::from_rgb8(28, 128, 52),
         (AccentColor::Green, true) => Color::from_rgb8(48, 209, 88),
         (AccentColor::Amber, false) => Color::from_rgb8(178, 80, 0),

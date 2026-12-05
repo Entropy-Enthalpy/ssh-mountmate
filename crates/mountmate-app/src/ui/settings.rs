@@ -361,20 +361,26 @@ fn general_section<'a>(
         ]
         .spacing(2),
         row![
-            button(match (locale, draft.connection_preferences_expanded) {
-                (Locale::English, false) => "Configure",
-                (Locale::English, true) => "Collapse",
-                (Locale::Chinese, false) => "展开配置",
-                (Locale::Chinese, true) => "收起",
-            })
-            .padding([5, 11])
+            button(
+                text(match (locale, draft.connection_preferences_expanded) {
+                    (Locale::English, false) => "Configure",
+                    (Locale::English, true) => "Collapse",
+                    (Locale::Chinese, false) => "展开配置",
+                    (Locale::Chinese, true) => "收起",
+                })
+                .size(13),
+            )
+            .padding([6, 12])
             .style(theme::button_secondary)
             .on_press(Message::ToggleSettingsConnectionPreferences),
-            button(match locale {
-                Locale::English => "Batch manage",
-                Locale::Chinese => "批量管理",
-            })
-            .padding([5, 11])
+            button(
+                text(match locale {
+                    Locale::English => "Batch manage",
+                    Locale::Chinese => "批量管理",
+                })
+                .size(13),
+            )
+            .padding([6, 12])
             .style(theme::button_ghost)
             .on_press_maybe((!app.editor_saving).then_some(Message::OpenBatchManagement)),
         ]
@@ -450,10 +456,13 @@ fn general_section<'a>(
             ]
             .spacing(2)
             .width(Fill),
-            button(match locale {
-                Locale::English => "Check updates",
-                Locale::Chinese => "检查更新",
-            })
+            button(
+                text(match locale {
+                    Locale::English => "Check updates",
+                    Locale::Chinese => "检查更新",
+                })
+                .size(13),
+            )
             .padding([6, 12])
             .style(theme::button_secondary)
             .on_press_maybe(
@@ -489,11 +498,14 @@ fn general_section<'a>(
         .align_y(Center);
         if info.asset.is_some() {
             avail = avail.push(
-                button(match locale {
-                    Locale::English => "Download & install",
-                    Locale::Chinese => "下载并安装",
-                })
-                .padding([5, 12])
+                button(
+                    text(match locale {
+                        Locale::English => "Download & install",
+                        Locale::Chinese => "下载并安装",
+                    })
+                    .size(13),
+                )
+                .padding([6, 12])
                 .style(theme::button_primary)
                 .on_press_maybe(
                     (!app.update_downloading && !app.update_cleanup_pending)
@@ -586,12 +598,12 @@ fn general_section<'a>(
                     ]
                     .spacing(2)
                     .width(Fill),
-                    button(locale.text(TextKey::RegisterFileManagerMenu))
-                        .padding([5, 11])
+                    button(text(locale.text(TextKey::RegisterFileManagerMenu)).size(13))
+                        .padding([6, 12])
                         .style(theme::button_secondary)
                         .on_press(Message::RegisterFileManagerMenu),
-                    button(locale.text(TextKey::RemoveFileManagerMenu))
-                        .padding([5, 10])
+                    button(text(locale.text(TextKey::RemoveFileManagerMenu)).size(13))
+                        .padding([6, 12])
                         .style(theme::button_ghost)
                         .on_press(Message::UnregisterFileManagerMenu),
                 ]
