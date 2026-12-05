@@ -584,7 +584,8 @@ fn mode_banner<'a>(app: &'a App, locale: Locale) -> Option<Element<'a, Message>>
                         Locale::English => "Select all",
                         Locale::Chinese => "全选",
                     })
-                    .on_toggle(Message::BatchSelectAllChanged),
+                    .on_toggle(Message::BatchSelectAllChanged)
+                    .style(theme::checkbox_style),
                 text(match locale {
                     Locale::English => format!("{selected_count} selected"),
                     Locale::Chinese => format!("已选 {selected_count} 项"),
@@ -651,7 +652,8 @@ fn mode_banner<'a>(app: &'a App, locale: Locale) -> Option<Element<'a, Message>>
                         Locale::English => "Select all",
                         Locale::Chinese => "全选",
                     })
-                    .on_toggle(Message::BatchSelectAllChanged),
+                    .on_toggle(Message::BatchSelectAllChanged)
+                    .style(theme::checkbox_style),
                 text(match locale {
                     Locale::English => format!("{selected_count} selected"),
                     Locale::Chinese => format!("已选 {selected_count} 项"),
@@ -788,9 +790,13 @@ fn tag_filter_bar<'a>(app: &'a App, tags: &[String], locale: Locale) -> Element<
                 .filter(|server| server.tags.iter().any(|candidate| candidate == tag))
                 .all(|server| app.selected_connections.contains(&server.id));
             let select_tag = tag.clone();
-            pills = pills.push(checkbox(tag_selected).on_toggle(move |selected| {
-                Message::BatchTagSelectionChanged(select_tag.clone(), selected)
-            }));
+            pills = pills.push(
+                checkbox(tag_selected)
+                    .on_toggle(move |selected| {
+                        Message::BatchTagSelectionChanged(select_tag.clone(), selected)
+                    })
+                    .style(theme::checkbox_style),
+            );
         }
         let filter_tag = tag.clone();
         let selected = app.connection_tag_filter.as_deref() == Some(tag.as_str());
@@ -1038,9 +1044,11 @@ fn single_mount_card<'a>(
         let selection_id = id.clone();
         return container(
             row![
-                checkbox(app.selected_connections.contains(id)).on_toggle(move |selected| {
-                    Message::BatchSelectionChanged(selection_id.clone(), selected)
-                }),
+                checkbox(app.selected_connections.contains(id))
+                    .on_toggle(move |selected| {
+                        Message::BatchSelectionChanged(selection_id.clone(), selected)
+                    })
+                    .style(theme::checkbox_style),
                 tile,
                 details,
             ]
@@ -1065,6 +1073,7 @@ fn single_mount_card<'a>(
                     Locale::Chinese => "登录自启",
                 })
                 .on_toggle(move |enabled| Message::BatchStartupChanged(startup_id.clone(), enabled))
+                .style(theme::checkbox_style)
                 .into()
         } else if login_startup_available {
             checkbox(auto_mount_at_login)
@@ -1072,6 +1081,7 @@ fn single_mount_card<'a>(
                     Locale::English => "At login",
                     Locale::Chinese => "登录自启",
                 })
+                .style(theme::checkbox_style)
                 .into()
         } else {
             text(match locale {
@@ -1085,9 +1095,11 @@ fn single_mount_card<'a>(
 
         return container(
             row![
-                checkbox(app.selected_connections.contains(id)).on_toggle(move |selected| {
-                    Message::BatchSelectionChanged(selection_id.clone(), selected)
-                }),
+                checkbox(app.selected_connections.contains(id))
+                    .on_toggle(move |selected| {
+                        Message::BatchSelectionChanged(selection_id.clone(), selected)
+                    })
+                    .style(theme::checkbox_style),
                 tile,
                 details,
                 startup_control,
@@ -1380,14 +1392,17 @@ fn cluster_group_card<'a>(
                     .on_toggle(move |enabled| {
                         Message::BatchStartupChanged(startup_id.clone(), enabled)
                     })
+                    .style(theme::checkbox_style)
                     .into()
             } else {
                 Space::new().width(0).into()
             };
             row![
-                checkbox(app.selected_connections.contains(id)).on_toggle(move |selected| {
-                    Message::BatchSelectionChanged(selection_id.clone(), selected)
-                }),
+                checkbox(app.selected_connections.contains(id))
+                    .on_toggle(move |selected| {
+                        Message::BatchSelectionChanged(selection_id.clone(), selected)
+                    })
+                    .style(theme::checkbox_style),
                 group_title,
                 Space::new().width(Fill),
                 startup_control,
@@ -1399,9 +1414,11 @@ fn cluster_group_card<'a>(
         ConnectionListMode::Tags => {
             let selection_id = id.clone();
             row![
-                checkbox(app.selected_connections.contains(id)).on_toggle(move |selected| {
-                    Message::BatchSelectionChanged(selection_id.clone(), selected)
-                }),
+                checkbox(app.selected_connections.contains(id))
+                    .on_toggle(move |selected| {
+                        Message::BatchSelectionChanged(selection_id.clone(), selected)
+                    })
+                    .style(theme::checkbox_style),
                 group_title,
             ]
             .spacing(10)

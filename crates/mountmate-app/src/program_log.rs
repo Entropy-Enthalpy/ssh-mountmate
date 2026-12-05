@@ -266,6 +266,7 @@ impl ProgramLog {
                     checkbox(self.follow)
                         .label(tr("Follow", "实时滚动"))
                         .on_toggle(Message::Follow)
+                        .style(theme::checkbox_style)
                         .size(15)
                         .text_size(13),
                 )

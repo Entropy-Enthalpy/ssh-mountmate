@@ -1,6 +1,8 @@
 //! Calibrated light and dark Apple-inspired palettes and widget styles.
 
-use iced::widget::{button, container, pick_list, progress_bar, rule, text, text_input, toggler};
+use iced::widget::{
+    button, checkbox, container, pick_list, progress_bar, rule, text, text_input, toggler,
+};
 use iced::{Background, Border, Color, Font, Shadow, Theme, Vector, font, theme::Palette};
 use mountmate_core::{AccentColor, AppearanceMode};
 
@@ -457,6 +459,84 @@ pub(crate) fn button_pill(theme: &Theme, status: button::Status, selected: bool)
     }
 }
 
+pub(crate) fn button_segment(
+    theme: &Theme,
+    status: button::Status,
+    selected: bool,
+) -> button::Style {
+    let t = tokens(theme);
+    if selected {
+        let bg = if t.dark { t.subtle } else { Color::WHITE };
+        return button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: t.ink_primary,
+            border: Border {
+                color: t.border_strong,
+                width: 1.0,
+                radius: 8.0.into(),
+            },
+            shadow: Shadow::default(),
+            snap: true,
+        };
+    }
+    let (bg, fg) = match status {
+        button::Status::Active => (None, t.ink_secondary),
+        button::Status::Hovered => (Some(Background::Color(t.hover_tint)), t.ink_primary),
+        button::Status::Pressed => (Some(Background::Color(t.pressed_tint)), t.ink_primary),
+        button::Status::Disabled => (None, with_alpha(t.ink_muted, 0.45)),
+    };
+    button::Style {
+        background: bg,
+        text_color: fg,
+        border: Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: 8.0.into(),
+        },
+        shadow: Shadow::default(),
+        snap: true,
+    }
+}
+
+pub(crate) fn button_directory_row(
+    theme: &Theme,
+    status: button::Status,
+    selected: bool,
+) -> button::Style {
+    let t = tokens(theme);
+    let (bg, border_color) = if selected {
+        let base_alpha = if t.dark { 0.14 } else { 0.08 };
+        let alpha = match status {
+            button::Status::Hovered => base_alpha + 0.05,
+            button::Status::Pressed => base_alpha + 0.09,
+            _ => base_alpha,
+        };
+        (
+            Some(Background::Color(with_alpha(t.accent, alpha))),
+            with_alpha(t.accent, 0.30),
+        )
+    } else {
+        let bg = match status {
+            button::Status::Active => None,
+            button::Status::Hovered => Some(Background::Color(t.hover_tint)),
+            button::Status::Pressed => Some(Background::Color(t.pressed_tint)),
+            button::Status::Disabled => None,
+        };
+        (bg, Color::TRANSPARENT)
+    };
+    button::Style {
+        background: bg,
+        text_color: t.ink_primary,
+        border: Border {
+            color: border_color,
+            width: if selected { 1.0 } else { 0.0 },
+            radius: 9.0.into(),
+        },
+        shadow: Shadow::default(),
+        snap: true,
+    }
+}
+
 pub(crate) fn button_sidebar_item(
     theme: &Theme,
     status: button::Status,
@@ -729,6 +809,27 @@ pub(crate) fn drive_tile(theme: &Theme, mounted: bool, has_error: bool) -> conta
     })
 }
 
+pub(crate) fn check_indicator(theme: &Theme, checked: bool, disabled: bool) -> container::Style {
+    let t = tokens(theme);
+    let (bg, border_color) = if checked {
+        let fill = if disabled {
+            with_alpha(t.accent_fill, 0.42)
+        } else {
+            t.accent_fill
+        };
+        (fill, fill)
+    } else if disabled {
+        (with_alpha(t.subtle, 0.55), with_alpha(t.divider, 0.75))
+    } else {
+        (t.surface, t.border_strong)
+    };
+    container::Style::default().background(bg).border(Border {
+        color: border_color,
+        width: 1.0,
+        radius: 5.0.into(),
+    })
+}
+
 pub(crate) fn mount_pill(theme: &Theme) -> container::Style {
     let t = tokens(theme);
     container::Style::default()
@@ -868,6 +969,43 @@ pub(crate) fn progress_thin(theme: &Theme, tone: ProgressTone) -> progress_bar::
             width: 0.0,
             radius: 999.0.into(),
         },
+    }
+}
+
+pub(crate) fn checkbox_style(theme: &Theme, status: checkbox::Status) -> checkbox::Style {
+    let t = tokens(theme);
+    let (bg, icon_color, border_color) = match status {
+        checkbox::Status::Active { is_checked: true } => {
+            (t.accent_fill, Color::WHITE, t.accent_fill)
+        }
+        checkbox::Status::Hovered { is_checked: true } => {
+            let hover = shift_color(t.accent_fill, if t.dark { 0.06 } else { -0.05 });
+            (hover, Color::WHITE, hover)
+        }
+        checkbox::Status::Disabled { is_checked: true } => (
+            with_alpha(t.accent_fill, 0.42),
+            with_alpha(Color::WHITE, 0.78),
+            Color::TRANSPARENT,
+        ),
+        checkbox::Status::Active { is_checked: false } => {
+            (t.surface, t.ink_primary, t.border_strong)
+        }
+        checkbox::Status::Hovered { is_checked: false } => (t.subtle, t.ink_primary, t.accent),
+        checkbox::Status::Disabled { is_checked: false } => (
+            with_alpha(t.subtle, 0.55),
+            t.ink_muted,
+            with_alpha(t.divider, 0.75),
+        ),
+    };
+    checkbox::Style {
+        background: Background::Color(bg),
+        icon_color,
+        border: Border {
+            color: border_color,
+            width: 1.0,
+            radius: 5.0.into(),
+        },
+        text_color: Some(t.ink_primary),
     }
 }
 

@@ -1,19 +1,45 @@
 //! Editor-only SAI setup; authentication never enters the mount service or saved settings.
 use crate::i18n::Locale;
 use crate::program_log::Level;
-use crate::ui::components::{StatusTone, sai_micro_badge, status_dot};
+use crate::ui::components::{StatusTone, hairline, sai_micro_badge, status_dot};
 use crate::ui::svg_icons::{Icon, IconTone, icon};
 use crate::ui::theme;
-use iced::widget::{Space, button, checkbox, column, container, pick_list, row, scrollable, text};
-use iced::{Center, Element, Fill, Font, Task, clipboard};
+use iced::widget::{Space, button, column, container, pick_list, row, scrollable, text, text_input};
+use iced::{Center, Element, Fill, Font, Length, Task, clipboard};
 use mountmate_core::connection::{ConnectionDraft, ConnectionSource};
 use mountmate_sai::{
     Client, ConfiguredConnection, Connection, EnrollmentProgress, Error, Login, MountRole,
-    MountRoot, MountRootPage, PORTAL, Session,
+    MountRoot, MountRootKind, MountRootPage, PORTAL, Session,
 };
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
+
+const AUTO_LOAD_ROOT_LIMIT: usize = 500;
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum RootCategory {
+    #[default]
+    All,
+    Personal,
+    Organization,
+    Project,
+}
+
+impl RootCategory {
+    const ALL: [Self; 4] = [Self::All, Self::Personal, Self::Organization, Self::Project];
+
+    fn matches(self, kind: MountRootKind) -> bool {
+        match self {
+            Self::All => true,
+            Self::Personal => kind == MountRootKind::Home,
+            Self::Organization => {
+                matches!(kind, MountRootKind::OrgShare | MountRootKind::OrgUserDir)
+            }
+            Self::Project => kind == MountRootKind::ProjectRoot,
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub enum Message {
@@ -29,6 +55,9 @@ pub enum Message {
     LoadMountRoots,
     MountRootsLoaded(u64, u64, Result<MountRootPage, Error>),
     ToggleMountRoot(String, bool),
+    RootSearchChanged(String),
+    RootCategoryChanged(RootCategory),
+    ClearSelectedRoots,
     Enroll,
     Reauthorize,
     EnrollmentProgress(u64, EnrollmentProgress),
@@ -139,6 +168,8 @@ pub struct State {
     show_device_code: bool,
     roots: Vec<MountRoot>,
     selected_roots: HashSet<String>,
+    root_search: String,
+    root_category: RootCategory,
     roots_cursor: Option<String>,
     roots_loaded: bool,
     roots_pending: bool,
@@ -171,6 +202,9 @@ impl State {
     }
     pub fn in_progress(&self) -> bool {
         self.pending || self.session.is_some() || self.directory_only()
+    }
+    pub fn has_session(&self) -> bool {
+        self.session.is_some()
     }
     pub fn directory_only(&self) -> bool {
         self.directory_target.is_some()
@@ -483,6 +517,9 @@ impl State {
                         self.roots.extend(page.items);
                         self.roots_cursor = page.next_cursor;
                         self.roots_loaded = true;
+                        if self.roots_cursor.is_some() && self.roots.len() < AUTO_LOAD_ROOT_LIMIT {
+                            return (self.load_roots(), None);
+                        }
                     }
                     Ok(_) => self.roots_error = Some(Error::Contract),
                     Err(Error::DirectoryChanged) => {
@@ -491,6 +528,15 @@ impl State {
                     }
                     Err(error) => self.roots_error = Some(error),
                 }
+            }
+            Message::RootSearchChanged(query) if !self.pending => {
+                self.root_search = query;
+            }
+            Message::RootCategoryChanged(category) if !self.pending => {
+                self.root_category = category;
+            }
+            Message::ClearSelectedRoots if !self.pending => {
+                self.selected_roots.clear();
             }
             Message::ToggleMountRoot(id, checked) if !self.pending => {
                 if !checked {
@@ -625,6 +671,8 @@ impl State {
         self.roots_generation = self.roots_generation.wrapping_add(1);
         self.roots.clear();
         self.selected_roots.clear();
+        self.root_search.clear();
+        self.root_category = RootCategory::All;
         self.roots_cursor = None;
         self.roots_loaded = false;
         self.roots_pending = false;
@@ -681,20 +729,45 @@ impl State {
             Locale::English => en,
             Locale::Chinese => zh,
         };
-        let heading = if self.directory_only() {
+        let picking_directories = self.session.is_some() && !self.pending && self.login.is_none();
+        let choices = if picking_directories {
+            self.available_connections()
+        } else {
+            Vec::new()
+        };
+        let heading = if picking_directories && !choices.is_empty() {
+            tr("Choose workspace directories", "选择工作位置")
+        } else if self.directory_only() {
             tr("Choose SAI directories", "选择 SAI 目录")
         } else {
             tr("Set up with a SAI account", "使用 SAI 账号配置")
         };
-        let mut content = column![
-            row![
-                sai_micro_badge(),
-                text(heading).size(15).font(theme::font_semibold()),
-            ]
-            .spacing(8)
-            .align_y(Center),
+        let mut header_row = row![
+            sai_micro_badge(),
+            text(heading).size(15).font(theme::font_semibold()),
         ]
-        .spacing(12);
+        .spacing(8)
+        .align_y(Center);
+        if picking_directories && choices.len() == 1 {
+            let site = &choices[0];
+            header_row = header_row.push(Space::new().width(Fill)).push(
+                container(
+                    text(format!("{} · {}", site.name, site.username))
+                        .size(12)
+                        .style(theme::text_secondary),
+                )
+                .padding([3, 10])
+                .style(theme::pill_badge),
+            );
+        } else if picking_directories && choices.len() > 1 {
+            header_row = header_row.push(Space::new().width(Fill)).push(
+                pick_list(choices, self.selected.clone(), Message::Select)
+                    .width(Length::Fixed(280.0))
+                    .style(|t, s| theme::pick_list_style(t, s, false)),
+            );
+        }
+        let mut content = column![header_row].spacing(12);
+        let mut footer_rendered = false;
         if let Some(target) = &self.directory_target {
             content = content.push(
                 text(format!("{}@{}:{}", target.user, target.host, target.port))
@@ -901,48 +974,9 @@ impl State {
                     );
                 }
             } else {
-                content = content.push(
-                    pick_list(choices, self.selected.clone(), Message::Select)
-                        .width(Fill)
-                        .style(|t, s| theme::pick_list_style(t, s, false)),
-                );
                 if session.has_mount_directory_discovery() {
                     content = content.push(self.directory_view(locale));
                 }
-                let primary_action = if self.directory_only() {
-                    button(
-                        text(tr("Add selected directories", "添加所选目录"))
-                            .size(13)
-                            .font(theme::font_medium()),
-                    )
-                    .padding([7, 16])
-                    .style(theme::button_primary)
-                    .on_press_maybe(
-                        (self.selected.is_some()
-                            && !self.selected_roots.is_empty()
-                            && self.selection_ready())
-                        .then_some(Message::UseDirectories),
-                    )
-                } else if self.needs_new_key() {
-                    button(
-                        text(tr("Authorize with a new key", "使用新密钥重新授权"))
-                            .size(13)
-                            .font(theme::font_medium()),
-                    )
-                    .padding([7, 16])
-                    .style(theme::button_primary)
-                    .on_press_maybe(self.selection_ready().then_some(Message::Reauthorize))
-                } else {
-                    button(
-                        text(tr("Continue setup", "继续配置"))
-                            .size(13)
-                            .font(theme::font_medium()),
-                    )
-                    .padding([7, 16])
-                    .style(theme::button_primary)
-                    .on_press_maybe(self.selection_ready().then_some(Message::Enroll))
-                };
-                content = content.push(primary_action);
                 if self.needs_new_key() {
                     content = content.push(
                         text(tr(
@@ -953,12 +987,96 @@ impl State {
                         .style(theme::text_muted),
                     );
                 }
+                if !self.directory_only() {
+                    content = content.push(
+                        text(tr(
+                            "The private key stays on this device; remove the public key in the SAI console to revoke access.",
+                            "私钥保存在本机，如需撤销授权请在 SAI 控制台移除公钥。",
+                        ))
+                        .size(12)
+                        .style(theme::text_muted),
+                    );
+                }
+                let selected_count = self.selected_roots.len();
+                let primary_label = if self.directory_only() {
+                    if selected_count > 0 {
+                        match locale {
+                            Locale::English => format!("Add {selected_count} directories"),
+                            Locale::Chinese => format!("添加所选目录（{selected_count}）"),
+                        }
+                    } else {
+                        tr("Add selected directories", "添加所选目录").to_owned()
+                    }
+                } else if self.needs_new_key() {
+                    tr("Authorize with a new key", "使用新密钥重新授权").to_owned()
+                } else if selected_count > 0 {
+                    match locale {
+                        Locale::English => format!("Continue ({selected_count} selected)"),
+                        Locale::Chinese => format!("继续配置（已选 {selected_count} 个）"),
+                    }
+                } else {
+                    tr("Continue setup", "继续配置").to_owned()
+                };
+                let primary_action = if self.directory_only() {
+                    button(text(primary_label).size(13).font(theme::font_medium()))
+                        .padding([7, 16])
+                        .style(theme::button_primary)
+                        .on_press_maybe(
+                            (self.selected.is_some()
+                                && !self.selected_roots.is_empty()
+                                && self.selection_ready())
+                            .then_some(Message::UseDirectories),
+                        )
+                } else if self.needs_new_key() {
+                    button(text(primary_label).size(13).font(theme::font_medium()))
+                        .padding([7, 16])
+                        .style(theme::button_primary)
+                        .on_press_maybe(self.selection_ready().then_some(Message::Reauthorize))
+                } else {
+                    button(text(primary_label).size(13).font(theme::font_medium()))
+                        .padding([7, 16])
+                        .style(theme::button_primary)
+                        .on_press_maybe(self.selection_ready().then_some(Message::Enroll))
+                };
+                let mut footer = row![
+                    button(
+                        text(if self.directory_only() {
+                            tr("Cancel", "取消")
+                        } else {
+                            tr("Cancel setup", "取消账号配置")
+                        })
+                        .size(13)
+                        .font(theme::font_medium()),
+                    )
+                    .padding([7, 12])
+                    .style(theme::button_ghost)
+                    .on_press(Message::Cancel),
+                    Space::new().width(Fill),
+                ]
+                .spacing(8)
+                .align_y(Center);
+                if self.roots_cursor.is_some() && !self.roots_pending && self.roots_error.is_none()
+                {
+                    footer = footer.push(
+                        button(
+                            text(tr("Load more", "加载更多"))
+                                .size(13)
+                                .font(theme::font_medium()),
+                        )
+                        .padding([7, 12])
+                        .style(theme::button_secondary)
+                        .on_press(Message::LoadMountRoots),
+                    );
+                }
+                footer = footer.push(primary_action);
+                content = content.push(hairline()).push(footer);
+                footer_rendered = true;
             }
-            if !self.directory_only() {
+            if !self.directory_only() && !footer_rendered {
                 content = content.push(
                     text(tr(
-                        "The private key stays on this device. After registration, cancelling setup or deleting a connection does not revoke access; remove the key in the SAI console.",
-                        "私钥保存在本机。登记后，取消配置或删除连接不会撤销授权；请在 SAI 控制台移除公钥。",
+                        "The private key stays on this device; remove the public key in the SAI console to revoke access.",
+                        "私钥保存在本机，如需撤销授权请在 SAI 控制台移除公钥。",
                     ))
                     .size(12)
                     .style(theme::text_muted),
@@ -1064,7 +1182,7 @@ impl State {
                     .align_y(Center),
                 );
         }
-        if self.in_progress() {
+        if self.in_progress() && !footer_rendered {
             content = content.push(
                 button(
                     text(if self.directory_only() {
@@ -1088,87 +1206,226 @@ impl State {
     }
     fn directory_view(&self, locale: Locale) -> Element<'_, Message> {
         let tr = |en, zh| if locale == Locale::Chinese { zh } else { en };
-        let mut content = column![
-            text(tr("Mount directories (optional)", "挂载目录（可选）"))
-                .size(13)
-                .font(theme::font_semibold()),
+        let mut search_row = row![
+            text_input(
+                tr("Search workspace or path", "搜索工作位置或路径"),
+                &self.root_search,
+            )
+            .on_input(Message::RootSearchChanged)
+            .padding([8, 12])
+            .size(14)
+            .style(theme::input)
+            .width(Fill),
         ]
-        .spacing(8);
-        let mut choices = column![].spacing(8);
+        .spacing(8)
+        .align_y(Center);
+        if !self.root_search.is_empty() {
+            search_row = search_row.push(
+                button(icon(Icon::Close, 14.0, IconTone::Secondary))
+                    .padding([7, 8])
+                    .style(theme::button_ghost)
+                    .on_press(Message::RootSearchChanged(String::new())),
+            );
+        }
+
+        let mut tabs = row![].spacing(6).width(Fill);
+        for category in RootCategory::ALL {
+            let selected = self.root_category == category;
+            let label = match (category, locale) {
+                (RootCategory::All, Locale::English) => "All",
+                (RootCategory::All, Locale::Chinese) => "全部",
+                (RootCategory::Personal, Locale::English) => "Personal",
+                (RootCategory::Personal, Locale::Chinese) => "个人",
+                (RootCategory::Organization, Locale::English) => "Organizations",
+                (RootCategory::Organization, Locale::Chinese) => "组织",
+                (RootCategory::Project, Locale::English) => "Projects",
+                (RootCategory::Project, Locale::Chinese) => "项目",
+            };
+            tabs = tabs.push(
+                button(
+                    container(text(label).size(13).font(if selected {
+                        theme::font_medium()
+                    } else {
+                        theme::ui_font()
+                    }))
+                    .width(Fill)
+                    .center_x(Fill),
+                )
+                .padding([7, 10])
+                .width(Fill)
+                .style(move |t, s| theme::button_segment(t, s, selected))
+                .on_press(Message::RootCategoryChanged(category)),
+            );
+        }
+
+        let selected_count = self.selected_roots.len();
+        let status_strip: Element<'_, Message> = if selected_count > 0 {
+            row![
+                text(match locale {
+                    Locale::English => format!("{selected_count} directory selected"),
+                    Locale::Chinese => format!("已选择 {selected_count} 个目录"),
+                })
+                .size(12)
+                .font(theme::font_medium())
+                .style(theme::text_accent),
+                Space::new().width(Fill),
+                button(text(tr("Clear", "清空")).size(12))
+                    .padding([2, 8])
+                    .style(theme::button_ghost)
+                    .on_press(Message::ClearSelectedRoots),
+            ]
+            .align_y(Center)
+            .into()
+        } else {
+            text(tr(
+                "Select directories to mount (optional)",
+                "勾选要挂载的目录，支持多选，也可直接继续",
+            ))
+            .size(12)
+            .style(theme::text_muted)
+            .into()
+        };
+
+        let mut content = column![search_row, tabs, status_strip, hairline()].spacing(10);
+
+        let query = self.root_search.trim().to_lowercase();
+        let filtered: Vec<&MountRoot> = self
+            .roots
+            .iter()
+            .filter(|root| {
+                self.root_category.matches(root.kind)
+                    && (query.is_empty()
+                        || root.display_name.to_lowercase().contains(&query)
+                        || root.path.to_lowercase().contains(&query))
+            })
+            .collect();
+
         let has_room = self.additional_selections() < self.mount_slots;
+        let mut choices = column![].spacing(4);
         let mut previous_kind = None;
-        for root in &self.roots {
+        for root in &filtered {
             if previous_kind != Some(root.kind) {
+                if previous_kind.is_some() {
+                    choices = choices.push(Space::new().height(6));
+                }
                 let label = match root.kind {
-                    mountmate_sai::MountRootKind::Home => tr("Home", "个人文件"),
-                    mountmate_sai::MountRootKind::OrgShare => tr("Shared folders", "组织共享目录"),
-                    mountmate_sai::MountRootKind::ProjectRoot => tr("Projects", "项目目录"),
-                    mountmate_sai::MountRootKind::OrgUserDir => tr("Member folders", "成员目录"),
+                    MountRootKind::Home => tr("Personal", "个人目录"),
+                    MountRootKind::OrgShare => tr("Organizations", "组织目录"),
+                    MountRootKind::ProjectRoot => tr("Projects", "项目目录"),
+                    MountRootKind::OrgUserDir => tr("Members", "成员目录"),
                 };
                 choices = choices.push(
-                    text(label)
-                        .size(12)
-                        .font(theme::font_semibold())
-                        .style(theme::text_secondary),
+                    container(
+                        text(label)
+                            .size(12)
+                            .font(theme::font_medium())
+                            .style(theme::text_muted),
+                    )
+                    .padding([2, 4]),
                 );
                 previous_kind = Some(root.kind);
             }
             let already_added =
                 self.directory_only() && self.existing_mount_paths.contains(&root.path);
             let selected = already_added || self.selected_roots.contains(&root.id);
+            let can_toggle = !already_added
+                && self.roots_error != Some(Error::DirectoryChanged)
+                && (selected || has_room || self.existing_mount_paths.contains(&root.path));
             let id = root.id.clone();
-            let role = match root.role {
-                MountRole::Read => tr("Read only", "只读"),
-                MountRole::Write => tr("Read / write", "读写"),
-            };
-            let label = if already_added {
-                format!("{} · {role} · {}", root.display_name, tr("Added", "已添加"))
+
+            let check_box = container(if selected {
+                icon(Icon::Check, 11.0, IconTone::OnAccent)
             } else {
-                format!("{} · {role}", root.display_name)
+                Space::new().width(11).height(11).into()
+            })
+            .width(Length::Fixed(18.0))
+            .height(Length::Fixed(18.0))
+            .center_x(Length::Fixed(18.0))
+            .center_y(Length::Fixed(18.0))
+            .style(move |t| theme::check_indicator(t, selected, !can_toggle));
+
+            let (path_prefix, path_leaf) = split_path_leaf(&root.path);
+            let path_row = row![
+                text(path_prefix)
+                    .size(12)
+                    .font(Font::MONOSPACE)
+                    .style(theme::text_muted),
+                text(path_leaf)
+                    .size(12)
+                    .font(Font::MONOSPACE)
+                    .style(theme::text_primary)
+                    .wrapping(text::Wrapping::WordOrGlyph),
+            ]
+            .align_y(Center);
+
+            let badge_label = if already_added {
+                tr("Added", "已添加")
+            } else {
+                match root.role {
+                    MountRole::Read => tr("Read-only", "只读"),
+                    MountRole::Write => tr("Read / write", "读写"),
+                }
             };
-            let choice = checkbox(selected)
-                .label(label)
-                .size(16)
-                .text_size(13)
-                .width(Fill)
-                .text_wrapping(text::Wrapping::WordOrGlyph);
-            choices = choices.push(
+            let badge = container(text(badge_label).size(11).style(theme::text_secondary))
+                .padding([2, 8])
+                .style(theme::pill_badge);
+
+            let row_content = row![
+                check_box,
+                icon(
+                    Icon::FolderOpen,
+                    16.0,
+                    if selected {
+                        IconTone::Accent
+                    } else {
+                        IconTone::Secondary
+                    },
+                ),
                 column![
-                    choice.on_toggle_maybe(
-                        (!already_added
-                            && self.roots_error != Some(Error::DirectoryChanged)
-                            && (selected
-                                || has_room
-                                || self.existing_mount_paths.contains(&root.path)))
-                        .then_some(move |checked| {
-                            Message::ToggleMountRoot(id.clone(), checked)
-                        })
-                    ),
-                    text(&root.path)
-                        .size(11)
-                        .font(Font::MONOSPACE)
-                        .style(theme::text_muted)
-                        .width(Fill)
+                    text(&root.display_name)
+                        .size(14)
+                        .font(theme::font_medium())
                         .wrapping(text::Wrapping::WordOrGlyph),
+                    path_row,
                 ]
-                .spacing(3),
+                .spacing(2)
+                .width(Fill),
+                badge,
+            ]
+            .spacing(10)
+            .align_y(Center);
+
+            choices = choices.push(
+                button(row_content)
+                    .padding([9, 10])
+                    .width(Fill)
+                    .style(move |t, s| theme::button_directory_row(t, s, selected))
+                    .on_press_maybe(can_toggle.then_some(Message::ToggleMountRoot(id, !selected))),
             );
         }
-        if !self.roots.is_empty() {
+
+        if !filtered.is_empty() {
+            content = content.push(
+                scrollable(choices.width(Fill).padding(iced::Padding {
+                    right: 10.0,
+                    ..iced::Padding::ZERO
+                }))
+                .width(Fill)
+                .height(Length::Fixed(316.0)),
+            );
+        } else if !self.roots.is_empty() && !self.roots_pending {
             content = content.push(
                 container(
-                    scrollable(choices.width(Fill).padding(iced::Padding {
-                        right: 12.0,
-                        ..iced::Padding::ZERO
-                    }))
-                    .width(Fill)
-                    .height(iced::Length::Fixed(200.0)),
+                    text(tr("No matching directories", "当前筛选条件下暂无匹配目录"))
+                        .size(13)
+                        .style(theme::text_muted),
                 )
-                .padding([10, 12])
+                .padding([36, 12])
                 .width(Fill)
-                .style(theme::subtle_panel),
+                .center_x(Fill),
             );
         }
+
         if self.roots_pending {
             content = content.push(
                 row![
@@ -1219,17 +1476,6 @@ impl State {
                 .style(theme::button_secondary)
                 .on_press(Message::Restart)
             });
-        } else if self.roots_cursor.is_some() {
-            content = content.push(
-                button(
-                    text(tr("More directories", "更多目录"))
-                        .size(12)
-                        .font(theme::font_medium()),
-                )
-                .padding([6, 12])
-                .style(theme::button_secondary)
-                .on_press(Message::LoadMountRoots),
-            );
         } else if self.roots_loaded && self.roots.is_empty() {
             content = content.push(
                 text(tr("No available directories.", "暂无可用目录。"))
@@ -1238,6 +1484,14 @@ impl State {
             );
         }
         content.into()
+    }
+}
+
+fn split_path_leaf(path: &str) -> (&str, &str) {
+    let trimmed = path.trim_end_matches('/');
+    match trimmed.rfind('/') {
+        Some(index) if index + 1 < trimmed.len() => (&trimmed[..=index], &trimmed[index + 1..]),
+        _ => ("", path),
     }
 }
 fn directory_error_text(error: Error, locale: Locale) -> String {
@@ -1597,5 +1851,21 @@ mod tests {
         assert!(!state.ready);
         assert!(state.verification_url.is_none());
         assert!(!state.browser_failed);
+    }
+
+    #[test]
+    fn split_path_leaf_highlights_final_segment_and_categories_match_kinds() {
+        assert_eq!(split_path_leaf("/home/alice"), ("/home/", "alice"));
+        assert_eq!(
+            split_path_leaf("/org/org-open-sai/share"),
+            ("/org/org-open-sai/", "share")
+        );
+        assert_eq!(split_path_leaf("/"), ("", "/"));
+        assert!(RootCategory::Personal.matches(MountRootKind::Home));
+        assert!(!RootCategory::Personal.matches(MountRootKind::ProjectRoot));
+        assert!(RootCategory::Organization.matches(MountRootKind::OrgShare));
+        assert!(RootCategory::Organization.matches(MountRootKind::OrgUserDir));
+        assert!(RootCategory::Project.matches(MountRootKind::ProjectRoot));
+        assert!(RootCategory::All.matches(MountRootKind::ProjectRoot));
     }
 }

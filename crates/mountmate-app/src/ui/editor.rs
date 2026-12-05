@@ -217,7 +217,7 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
     // -----------------------------------------------------------------------
     if draft.source == ConnectionSource::SaiCluster && app.editor.sai.in_progress() {
         let stepper = sai_wizard_stepper(
-            if app.editor.sai.directory_only() {
+            if app.editor.sai.directory_only() || app.editor.sai.has_session() {
                 2
             } else {
                 1
@@ -230,12 +230,12 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
         } else {
             controls.freeze(picker)
         };
-        return editor_page_shell(
-            header,
-            column![controls.freeze(source_selector), stepper, picker]
-                .spacing(16)
-                .max_width(820),
-        );
+        let mut sections = column![].spacing(14).max_width(820);
+        if !app.editor.sai.has_session() {
+            sections = sections.push(controls.freeze(source_selector));
+        }
+        sections = sections.push(stepper).push(picker);
+        return editor_page_shell(header, sections);
     }
 
     // -----------------------------------------------------------------------
@@ -1381,7 +1381,8 @@ fn advanced_options_body<'a>(
         managed_fields = managed_fields.push(
             checkbox(draft.ssh_config_managed)
                 .label(locale.text(TextKey::WriteManagedProfile))
-                .on_toggle_maybe((!field_locked).then_some(Message::ManagedSshChanged)),
+                .on_toggle_maybe((!field_locked).then_some(Message::ManagedSshChanged))
+                .style(theme::checkbox_style),
         );
         if draft.ssh_config_managed
             && draft.connection_method == ConnectionMethod::Native
@@ -1390,7 +1391,8 @@ fn advanced_options_body<'a>(
             managed_fields = managed_fields.push(
                 checkbox(draft.copy_key_to_ssh_dir)
                     .label(locale.text(TextKey::CopyPrivateKey))
-                    .on_toggle_maybe((!field_locked).then_some(Message::CopyKeyChanged)),
+                    .on_toggle_maybe((!field_locked).then_some(Message::CopyKeyChanged))
+                    .style(theme::checkbox_style),
             );
         }
     }
