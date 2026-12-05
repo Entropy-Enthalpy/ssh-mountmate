@@ -65,7 +65,7 @@ fn is_transfer_overview_target(app: &App, id: &str) -> bool {
 
 fn effective_writeback_state<'a>(app: &'a App, id: &str) -> WritebackState<'a> {
     if let Some(Err(error)) = app.mount_observations.get(id) {
-        WritebackState::Unavailable(error.as_str())
+        WritebackState::Unavailable(error)
     } else {
         app.mount_feedback.writeback_state(id)
     }
