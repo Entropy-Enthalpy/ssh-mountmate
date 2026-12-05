@@ -11,6 +11,9 @@ use std::sync::{
 #[path = "native_tests.rs"]
 mod native;
 
+#[path = "mount_tests.rs"]
+mod mount_directory;
+
 #[derive(Clone, Debug)]
 struct Request {
     method: String,
@@ -304,18 +307,24 @@ async fn cancelled_browser_approval_keeps_the_key_and_original_retry_identity() 
     let root = tempfile::tempdir().unwrap();
     let mut confirmations = 0;
     for _ in 0..2 {
-        assert!(
-            tokio::time::timeout(
-                Duration::from_millis(100),
-                session.enroll_with_progress(&session.connections()[0], root.path(), |progress| {
-                    if matches!(progress, EnrollmentProgress::VerificationRequired(_)) {
-                        confirmations += 1;
-                    }
-                })
-            )
-            .await
-            .is_err()
-        );
+        let (confirmed, confirmation) = tokio::sync::oneshot::channel();
+        let mut confirmed = Some(confirmed);
+        let enrollment =
+            session.enroll_with_progress(&session.connections()[0], root.path(), |progress| {
+                if matches!(progress, EnrollmentProgress::VerificationRequired(_)) {
+                    confirmations += 1;
+                    confirmed.take().unwrap().send(()).unwrap();
+                }
+            });
+        tokio::pin!(enrollment);
+        tokio::select! {
+            result = &mut enrollment => panic!("enrollment completed before cancellation: {result:?}"),
+            result = tokio::time::timeout(Duration::from_secs(5), confirmation) => {
+                result.expect("browser confirmation was not reached").unwrap();
+            }
+        }
+        // Drop the future while awaiting browser approval, regardless of key
+        // generation or filesystem speed on this test host.
     }
     tokio::time::sleep(Duration::from_millis(2100)).await;
     assert_eq!(confirmations, 2);
@@ -686,6 +695,97 @@ async fn issuer_and_endpoint_mismatches_stop_before_credentials() {
         assert_eq!(service.requests.lock().unwrap().len(), 2);
     }
 }
+#[tokio::test]
+async fn complete_verification_uri_preserves_the_original_device_authorization() {
+    let service = Fixture::new(|request, origin| {
+        if request.path != "/device" {
+            return None;
+        }
+        let mut body: Value = serde_json::from_str(&standard_reply(request, origin).body).unwrap();
+        body["verification_uri_complete"] = json!(format!("{origin}/verify?user_code=ABCD-EFGH"));
+        Some(reply(200, body))
+    });
+    let client = service.client().await.unwrap();
+    let login = client.start_login().await.unwrap();
+    assert!(login.has_complete_verification_url());
+    assert_eq!(
+        login.verification_url(),
+        service
+            .base
+            .join("verify?user_code=ABCD-EFGH")
+            .unwrap()
+            .as_str()
+    );
+    assert_eq!(
+        login.manual_verification_url(),
+        service.base.join("verify").unwrap().as_str()
+    );
+    assert_eq!(login.user_code(), "ABCD-EFGH");
+    assert!(!format!("{login:?}").contains("ABCD-EFGH"));
+    client.finish_login(&login).await.unwrap();
+    let requests = service.requests.lock().unwrap();
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| request.path == "/device")
+            .count(),
+        1
+    );
+    let token = requests
+        .iter()
+        .find(|request| request.path == "/token")
+        .unwrap();
+    let fields: std::collections::HashMap<_, _> =
+        url::form_urlencoded::parse(token.body.as_bytes()).collect();
+    assert_eq!(fields["device_code"], "secret-device-code");
+    assert!(!fields.contains_key("user_code"));
+}
+
+#[tokio::test]
+async fn absent_complete_verification_uri_retains_the_native_manual_fallback() {
+    let service = Fixture::new(|_, _| None);
+    let client = service.client().await.unwrap();
+    let login = client.start_login().await.unwrap();
+    assert!(!login.has_complete_verification_url());
+    assert_eq!(login.verification_url(), login.manual_verification_url());
+    assert_eq!(login.user_code(), "ABCD-EFGH");
+}
+
+#[tokio::test]
+async fn unsafe_complete_verification_uri_is_rejected_before_browser_or_token_use() {
+    for kind in ["origin", "credentials", "fragment"] {
+        let service = Fixture::new(move |request, origin| {
+            if request.path != "/device" {
+                return None;
+            }
+            let mut body: Value =
+                serde_json::from_str(&standard_reply(request, origin).body).unwrap();
+            let unsafe_uri = match kind {
+                "origin" => "https://untrusted.example/verify?user_code=ABCD-EFGH".to_owned(),
+                "credentials" => format!(
+                    "{}/verify?user_code=ABCD-EFGH",
+                    origin.replace("://", "://user@")
+                ),
+                _ => format!("{origin}/verify?user_code=ABCD-EFGH#unexpected"),
+            };
+            body["verification_uri_complete"] = json!(unsafe_uri);
+            Some(reply(200, body))
+        });
+        assert!(matches!(
+            service.client().await.unwrap().start_login().await,
+            Err(Error::Contract)
+        ));
+        assert!(
+            !service
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|request| request.path == "/token")
+        );
+    }
+}
+
 #[tokio::test]
 async fn device_polling_handles_pending_slow_down_and_denial() {
     let mut polls = 0;

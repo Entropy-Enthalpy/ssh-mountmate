@@ -3169,7 +3169,7 @@ dependencies = [
 
 [[package]]
 name = "mountmate-core"
-version = "0.6.21"
+version = "0.7.0-beta.1"
 dependencies = [
  "base64 0.22.1",
  "bcrypt",
@@ -3179,6 +3179,8 @@ dependencies = [
  "fs2",
  "glob",
  "keyring",
+ "libc",
+ "percent-encoding",
  "rand_core 0.6.4",
  "reqwest",
  "ring",
@@ -3202,8 +3204,10 @@ dependencies = [
 
 [[package]]
 name = "mountmate-platform"
-version = "0.6.21"
+version = "0.7.0-beta.1"
 dependencies = [
+ "futures-lite",
+ "gio",
  "mountmate-core",
  "notify-rust",
  "objc2 0.6.4",
@@ -3212,14 +3216,17 @@ dependencies = [
  "plist",
  "tempfile",
  "thiserror 2.0.18",
+ "tokio",
+ "uuid",
  "windows 0.61.3",
  "windows-registry",
  "windows-sys 0.61.2",
+ "zbus 5.17.0",
 ]
 
 [[package]]
 name = "mountmate-sai"
-version = "0.6.21"
+version = "0.7.0-beta.1"
 dependencies = [
  "mountmate-core",
  "oauth2",
@@ -5420,9 +5427,10 @@ dependencies = [
 
 [[package]]
 name = "ssh-mountmate"
-version = "0.6.21"
+version = "0.7.0-beta.1"
 dependencies = [
  "async-channel 2.5.0",
+ "chrono",
  "dark-light",
  "directories",
  "gtk",

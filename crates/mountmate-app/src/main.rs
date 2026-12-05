@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsStr;
 use std::fmt;
-use std::fs::{self, File};
+use std::fs::File;
 use std::hash::{Hash, Hasher};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -12,12 +12,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use iced::widget::{
-    Space, button, checkbox, column, container, keyed_column, pick_list, progress_bar, responsive,
-    row, rule, scrollable, stack, text, text_editor, text_input, toggler, tooltip,
+    Space, button, column, container, keyed_column, pane_grid, pick_list, row, scrollable, stack,
+    text, text_editor, text_input, tooltip,
 };
 use iced::{
-    Center, Color, Element, Fill, Length, Point, Size, Subscription, Task, Theme, clipboard,
-    theme::Palette, window,
+    Center, Color, Element, Fill, Length, Point, Size, Subscription, Task, Theme, clipboard, window,
 };
 use mountmate_core::app_command::{
     AppCommand, AppCommandError, AppCommandServer, InstanceLock, running_instance,
@@ -27,13 +26,10 @@ use mountmate_core::capacity::{CapacityInfo, InodeInfo};
 use mountmate_core::config_transfer::{plan_connection_import, write_connection_export};
 use mountmate_core::connection::{
     BatchImportSource, ConnectionDraft, ConnectionSource, DraftError, ImportAction, ImportStatus,
-    PreservedSecretState, SecretAction, SshImportPlan,
+    PreservedSecretState, SshImportPlan,
 };
 use mountmate_core::credential::{
-    CredentialChange, CredentialError, CredentialKind, CredentialMigration, CredentialStore,
-    SystemCredentialStore, credential_reference, delete_credential_references,
-    delete_server_credentials, prepare_server_to_obscure, prepare_server_to_system,
-    replace_verified, rollback_change,
+    CredentialKind, SystemCredentialStore, delete_server_credentials,
 };
 use mountmate_core::dependency::{
     DependencyStatus, WINFSP_INSTALL_URL, check_dependencies, mount_dependency_available,
@@ -50,14 +46,14 @@ use mountmate_core::mountpoint::{
 use mountmate_core::paths::AppPaths;
 use mountmate_core::plink_binary::resolve_plink;
 use mountmate_core::process::MountStatus;
-use mountmate_core::rclone::clear_rclone_remote_secrets;
 use mountmate_core::rclone_binary::resolve_rclone;
+use mountmate_core::sai_directory::SaiDirectory;
 use mountmate_core::service::{MountService, ServiceError};
-use mountmate_core::ssh::{
-    default_ssh_config_path, prepare_managed_ssh_server, remove_managed_ssh_server,
-};
-use mountmate_core::storage::{self, read_json};
-use mountmate_core::transfer::{TransferFile, TransferSnapshot};
+use mountmate_core::ssh::{default_ssh_config_path, remove_managed_ssh_server};
+use mountmate_core::storage;
+#[cfg(test)]
+use mountmate_core::transfer::TransferFile;
+use mountmate_core::transfer::TransferSnapshot;
 use mountmate_core::update::{UpdateInfo, check_for_updates};
 use mountmate_core::update_helper::{
     UpdateHealthAuthorization, run_update_helper, write_update_health_marker,
@@ -67,7 +63,7 @@ use mountmate_core::update_workflow::{PreparedUpdateLaunch, prepare_update_insta
 use mountmate_core::winfsp::{self, InstallOutcome as WinFspInstallOutcome};
 use mountmate_core::{
     APP_NAME, AccentColor, AppearanceMode, AuthMethod, ConnectionMethod, CredentialStorage,
-    FontScale, MountBackend, MountState, ServerConfig, Settings, VERSION,
+    FontScale, MountBackend, ServerConfig, Settings, VERSION,
 };
 #[cfg(windows)]
 use mountmate_platform::NativeWindowHandle;
@@ -77,14 +73,35 @@ use mountmate_platform::{
 };
 
 mod cli;
+mod configuration;
+mod connection_editor;
+use configuration::{ServerMutation, SettingsMutation, delete_retired_connection_credentials};
+#[cfg(test)]
+use connection_editor::compose_remote_path;
+use connection_editor::{
+    ConnectionEditor, MappingRow, MountpointPreflight, RemotePathChange,
+    mountpoint_preflight_result_is_current, split_remote_path,
+};
 mod connection_error;
 mod host_key_dialog;
 mod i18n;
 mod icons;
+mod mount_feedback;
+mod navigation;
+mod program_log;
 mod read_only;
+#[cfg(test)]
+use mount_feedback::TransferProgressHistory;
+use mount_feedback::{FeedbackRequest, MountFeedbacks, transfer_is_active};
+use navigation::{Navigation, Screen};
+mod sai_directory_flow;
+mod sai_directory_open;
 mod sai_setup;
 mod transfer_center;
 mod tray;
+mod ui;
+#[cfg(test)]
+mod workflow_tests;
 
 const CUSTOM_MOUNTPOINT_PENDING: &str = "__ui_custom_mountpoint_pending__";
 const EDITOR_FOCUS_SCOPE: &str = "editor-form";
@@ -112,19 +129,20 @@ fn editor_focus_operation(
 
 use cli::LaunchAction;
 use i18n::{Choice, LanguagePreference as Language, Locale, TextKey};
-use transfer_center::{
-    TransferTotals, connection_view as transfer_connection_view, totals as transfer_totals,
-};
+use program_log::Level as LogLevel;
+use transfer_center::{TransferTotals, totals as transfer_totals};
 use tray::{TrayAction, TrayController, TrayError};
 
 fn main() {
     if let Err(error) = run() {
         eprintln!("{error}");
         #[cfg(windows)]
-        if std::env::args()
-            .nth(1)
-            .is_none_or(|arg| matches!(arg.as_str(), "--show-main" | "--show-transfers"))
-        {
+        if std::env::args().nth(1).is_none_or(|arg| {
+            matches!(arg.as_str(), "--show-main" | "--show-transfers")
+                || arg
+                    .split_once(':')
+                    .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("ssh-mountmate"))
+        }) {
             rfd::MessageDialog::new()
                 .set_title(APP_NAME)
                 .set_description(&error)
@@ -278,7 +296,10 @@ fn run() -> Result<(), String> {
             let running = running_instance(&paths.app_command_state())
                 .map_err(|error| format!("Could not verify the running instance: {error}"))?;
             let gui_launch = matches!(&action, LaunchAction::Gui { .. });
-            if gui_launch && !same_instance_build(&running, &current_executable, VERSION) {
+            if gui_launch
+                && !matches!(&command, AppCommand::OpenSaiDirectory(_))
+                && !same_instance_build(&running, &current_executable, VERSION)
+            {
                 let version = if running.version.is_empty() {
                     "unknown / 未知"
                 } else {
@@ -356,6 +377,16 @@ fn run() -> Result<(), String> {
                 ));
             }
             let (command_sender, command_receiver) = async_channel::unbounded();
+            #[cfg(target_os = "macos")]
+            let _url_handler = {
+                let sender = command_sender.clone();
+                mountmate_platform::install_url_handler(move |raw| {
+                    if let Ok(directory) = SaiDirectory::from_uri(raw) {
+                        let _ = sender.try_send(AppCommand::OpenSaiDirectory(directory));
+                    }
+                })
+                .map_err(|error| error.to_string())?
+            };
             let command_server = Arc::new(
                 AppCommandServer::start_with_version(
                     paths.app_command_state(),
@@ -377,6 +408,11 @@ fn run() -> Result<(), String> {
                 update_health,
             };
             iced::daemon(move || App::new(bootstrap.clone()), App::update, App::view)
+                .settings(iced::Settings {
+                    default_font: ui::theme::ui_font(),
+                    default_text_size: iced::Pixels(14.0),
+                    ..iced::Settings::default()
+                })
                 .title(App::title)
                 .theme(App::theme)
                 .scale_factor(|app, _window| app.effective_font_scale().factor())
@@ -474,6 +510,36 @@ fn tray_retry_stream(deadline: &Instant) -> impl iced::futures::Stream<Item = Me
     })
 }
 
+fn connections_cursor_event(
+    event: iced::Event,
+    _status: iced::event::Status,
+    window: window::Id,
+) -> Option<Message> {
+    if let iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }) = event {
+        Some(Message::Ui(ui::UiMessage::MainCursorMoved {
+            window,
+            y: position.y,
+        }))
+    } else {
+        None
+    }
+}
+
+fn window_resize_event(
+    event: iced::Event,
+    _status: iced::event::Status,
+    window: window::Id,
+) -> Option<Message> {
+    if let iced::Event::Window(window::Event::Resized(size)) = event {
+        Some(Message::Ui(ui::UiMessage::MainWindowResized {
+            window,
+            height: size.height,
+        }))
+    } else {
+        None
+    }
+}
+
 fn editor_keyboard_event(
     event: iced::Event,
     status: iced::event::Status,
@@ -521,11 +587,9 @@ fn run_headless(paths: &AppPaths, command: AppCommand) -> Result<(), String> {
         }
         AppCommand::Open { id } => {
             find_server(&servers, &id)?;
-            let state: MountState =
-                read_json(&paths.state_file(&id)).map_err(|error| error.to_string())?;
             let locale =
                 Locale::from_preference(Language::from_value(&settings.language), Locale::system());
-            open_path(&state.mountpoint, locale)?;
+            open_observed_mount(&service, &id, locale).1?;
         }
         AppCommand::RefreshPath { path } => {
             let result = service
@@ -564,7 +628,7 @@ fn run_headless(paths: &AppPaths, command: AppCommand) -> Result<(), String> {
                 Ok(())
             }
         })?,
-        AppCommand::ShowMain | AppCommand::ShowTransfers => {
+        AppCommand::ShowMain | AppCommand::ShowTransfers | AppCommand::OpenSaiDirectory(_) => {
             return Err("a window command requires the GUI".into());
         }
         AppCommand::ExitForReplacement => {
@@ -632,6 +696,8 @@ fn print_refresh_result(result: &mountmate_core::rc::RefreshResult) {
     }
 }
 
+type MountObservation = Result<(MountStatus, Option<PathBuf>), String>;
+
 struct App {
     paths: AppPaths,
     _instance_lock: Arc<InstanceLock>,
@@ -657,14 +723,13 @@ struct App {
     reorder_original: Option<Vec<String>>,
     connection_list_saving: bool,
     service: MountService,
-    mount_statuses: HashMap<String, MountStatus>,
+    mount_observations: HashMap<String, MountObservation>,
+    status_reads: HashMap<String, u64>,
+    next_status_read: u64,
     busy: HashSet<String>,
     host_key_prompts: VecDeque<host_key_dialog::Prompt>,
-    transfers: HashMap<String, TransferSnapshot>,
-    transfer_history: HashMap<String, TransferProgressHistory>,
-    transfer_errors: HashMap<String, String>,
     operation_errors: HashMap<String, ConnectionOperationError>,
-    transfer_failures: HashMap<String, u8>,
+    mount_feedback: MountFeedbacks,
     transfer_refreshing: bool,
     main_window: window::Id,
     main_window_ready: bool,
@@ -680,19 +745,13 @@ struct App {
     transfer_popup: Option<window::Id>,
     transfer_popup_expanded: bool,
     dismissed_popups: HashSet<String>,
-    synced_polls: HashMap<String, u8>,
     notification_tracker: TransferNotificationTracker,
     pending_unmount_after_sync: HashSet<String>,
     confirmed_unmounts: HashSet<String>,
     popup_close_notice_shown: bool,
-    screen: Screen,
-    connection_draft: Option<ConnectionDraft>,
-    sai_setup: sai_setup::State,
-    connection_tags_input: String,
-    connection_custom_mountpoint: String,
-    windows_drive_letters: Vec<char>,
-    mountpoint_preflight: MountpointPreflight,
-    mountpoint_preflight_queue: MountpointPreflightQueue,
+    navigation: Navigation,
+    editor: ConnectionEditor,
+    directory_link: sai_directory_flow::State,
     settings_draft: Option<SettingsDraft>,
     log_view: Option<MountLogView>,
     log_window: Option<window::Id>,
@@ -703,12 +762,11 @@ struct App {
     terminal_error: Option<(String, String)>,
     custom_setting: Option<CustomSettingDraft>,
     editor_saving: bool,
-    ssh_import_loading: bool,
-    ssh_import_plan: Option<SshImportPlan>,
-    ssh_import_actions: Vec<ImportAction>,
+    mount_after_save_server_id: Option<String>,
     pending_delete: Option<String>,
     settings_recovery_dialog: Option<String>,
     status: String,
+    program_log: program_log::ProgramLog,
     status_generation: u64,
     update_health: Option<UpdateHealthAuthorization>,
     update_info: Option<UpdateInfo>,
@@ -723,23 +781,15 @@ struct App {
     dependency_checking: bool,
     win_fsp_install_pending: bool,
     win_fsp_pending_mounts: HashSet<String>,
-    capacities: HashMap<String, CapacityInfo>,
-    capacity_errors: HashSet<String>,
     capacity_refreshing: bool,
     capacity_refresh_pending: bool,
+    ui: ui::UiState,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
 struct UpdateDownloadProgress {
     received: u64,
     total: u64,
-}
-
-#[derive(Debug, Default)]
-struct TransferProgressHistory {
-    active: bool,
-    completed_bytes: u64,
-    known_files: HashMap<String, (u64, u64)>,
 }
 
 #[derive(Default)]
@@ -790,14 +840,6 @@ impl TransferNotificationTracker {
         self.observed_active.remove(server_id);
         self.notified_errors.remove(server_id);
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Screen {
-    Connections,
-    TransferCenter,
-    ConnectionEditor,
-    Settings,
 }
 
 #[derive(Debug, Clone)]
@@ -869,86 +911,9 @@ enum MountErrorAction {
     Dismiss,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-enum MountpointPreflight {
-    #[default]
-    NotRequired,
-    Checking(String),
-    Valid(String),
-    Invalid {
-        value: String,
-        error: String,
-    },
-}
-
-impl MountpointPreflight {
-    fn allows_save(&self) -> bool {
-        matches!(self, Self::NotRequired | Self::Valid(_))
-    }
-}
-
-#[derive(Default)]
-struct MountpointPreflightQueue {
-    generation: u64,
-    in_flight: Option<u64>,
-    pending: Option<PendingMountpointPreflight>,
-}
-
-struct PendingMountpointPreflight {
-    generation: u64,
-    value: String,
-    ready: bool,
-}
-
-impl MountpointPreflightQueue {
-    fn replace(&mut self, value: Option<String>) -> u64 {
-        self.generation = self.generation.wrapping_add(1);
-        self.pending = value.map(|value| PendingMountpointPreflight {
-            generation: self.generation,
-            value,
-            ready: false,
-        });
-        // A blocking filesystem probe cannot be cancelled. Keep its slot
-        // occupied across edits and cancellation until it actually finishes.
-        self.generation
-    }
-
-    fn mark_ready(&mut self, generation: u64) {
-        if let Some(pending) = &mut self.pending
-            && pending.generation == generation
-        {
-            pending.ready = true;
-        }
-    }
-
-    fn take_ready(&mut self) -> Option<PendingMountpointPreflight> {
-        if self.in_flight.is_some() || !self.pending.as_ref().is_some_and(|pending| pending.ready) {
-            return None;
-        }
-        let pending = self.pending.take()?;
-        self.in_flight = Some(pending.generation);
-        Some(pending)
-    }
-
-    fn finish(&mut self, generation: u64) {
-        if self.in_flight == Some(generation) {
-            self.in_flight = None;
-        }
-    }
-}
-
-fn mountpoint_preflight_result_is_current(
-    result_generation: u64,
-    current_generation: u64,
-    result_value: &str,
-    current_value: Option<&str>,
-) -> bool {
-    result_generation == current_generation && current_value == Some(result_value)
-}
-
 fn mount_error_summary(locale: Locale, cause: &str) -> String {
-    if let Some(failure) = connection_error::diagnose(cause) {
-        return failure.summary(locale);
+    if let Some(summary) = connection_error::summary(cause, locale) {
+        return summary;
     }
     let prefix = match locale {
         Locale::English => "Last operation failed: ",
@@ -1291,9 +1256,19 @@ impl SettingsDraft {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+enum UnmountChoice {
+    Wait,
+    Now,
+    Cancel,
+}
+
 #[derive(Debug, Clone)]
 enum Message {
+    Ui(ui::UiMessage),
+    ProgramLog(program_log::Message),
     AppCommand(AppCommand),
+    DirectoryLink(sai_directory_flow::Message),
     TrayAction(TrayAction),
     TrayTick,
     UpdateProgressTick,
@@ -1316,6 +1291,8 @@ enum Message {
     MainWindowOpened(window::Id),
     SettingsRecoveryDialogClosed,
     Refresh,
+    CheckMount(String),
+    MountRequested(String, MountOperation),
     RefreshFinished {
         generation: u64,
         expected_status: String,
@@ -1325,13 +1302,12 @@ enum Message {
         policy: StatusPublishPolicy,
         generation: Option<u64>,
         expected_status: Option<String>,
-        results: Vec<(String, Result<MountStatus, String>)>,
+        results: Vec<(String, u64, MountObservation)>,
     },
     TransferTick,
-    TransfersLoaded(Vec<(String, Result<TransferSnapshot, String>)>),
+    TransfersLoaded(Vec<(FeedbackRequest, Result<TransferSnapshot, String>)>),
     NotificationFinished(Result<(), String>),
     PopupOpened(window::Id),
-    ClosePopup(window::Id),
     TogglePopupDetails,
     CloseRequested(window::Id),
     ExitDecision(bool),
@@ -1378,7 +1354,6 @@ enum Message {
     OpenBatchManagement,
     OpenTransfers,
     CloseTransfers,
-    CloseTransfersDecision(rfd::MessageDialogResult),
     OpenSettings,
     OpenLogChooser,
     LogWindowOpened(window::Id),
@@ -1400,15 +1375,12 @@ enum Message {
     AddMountMapping,
     RemovePrimaryMapping,
     RemoveMountMapping(usize),
-    MappingRemoteBaseChanged(usize, String),
-    MappingRemoteSuffixChanged(usize, String),
     MappingLocalChanged(usize, String),
     MappingLocalChoice(usize, String),
     MappingBrowse(usize),
     MappingPicked(String, Option<PathBuf>),
     MountConnection(String, MountOperation),
-    RemoteBaseChanged(String),
-    RemoteSuffixChanged(String),
+    RemotePathChanged(MappingRow, RemotePathChange),
     MountpointChoiceChanged(String),
     CustomMountpointChanged(String),
     BrowseMountpoint,
@@ -1442,6 +1414,7 @@ enum Message {
     SshHostSelected(String),
     SshImportActionChanged(usize, ImportAction),
     SaveConnection,
+    SaveAndMountConnection,
     ConnectionSaved(Result<ServerMutation, String>),
     SettingsFieldChanged(SettingsField, String),
     BrowseCacheRoot,
@@ -1475,7 +1448,7 @@ enum Message {
     #[cfg(windows)]
     StartupDependenciesChecked(Result<DependencyStatus, String>),
     CapacityTick,
-    CapacitiesLoaded(Vec<(String, Result<Option<CapacityInfo>, String>)>),
+    CapacitiesLoaded(Vec<(FeedbackRequest, Result<Option<CapacityInfo>, String>)>),
     LanguageChanged(Language),
     AppearanceModeChanged(AppearanceMode),
     AccentColorChanged(AccentColor),
@@ -1490,11 +1463,10 @@ enum Message {
     ConnectionsExported(Result<bool, String>),
     SettingsSaved(Result<SettingsMutation, String>),
     StartupReconciled(Result<(), String>),
-    Mount(String),
     CancelPendingUnmount(String),
     UnmountWaitDecision {
         ids: Vec<String>,
-        result: rfd::MessageDialogResult,
+        choice: UnmountChoice,
     },
     UnmountNowDecision {
         ids: Vec<String>,
@@ -1512,7 +1484,12 @@ enum Message {
     DismissOperationError(String),
     OpenOperationLog(String),
     Open(String),
-    OpenFinished(Result<(), String>),
+    OpenFinished {
+        id: String,
+        request: u64,
+        observation: MountObservation,
+        result: Result<(), String>,
+    },
     Edit(String),
     Remove(String),
     CancelRemove,
@@ -1521,12 +1498,6 @@ enum Message {
         id: String,
         result: Result<ServerMutation, String>,
     },
-}
-
-#[derive(Debug, Clone)]
-struct ServerMutation {
-    servers: Vec<ServerConfig>,
-    warning: Option<String>,
 }
 
 fn source_config_mutation(message: &Message) -> bool {
@@ -1555,8 +1526,6 @@ fn is_editor_mutation(message: &Message) -> bool {
             | Message::SaiSetup(_)
             | Message::RemovePrimaryMapping
             | Message::RemoveMountMapping(_)
-            | Message::MappingRemoteBaseChanged(_, _)
-            | Message::MappingRemoteSuffixChanged(_, _)
             | Message::MappingLocalChanged(_, _)
             | Message::MappingLocalChoice(_, _)
             | Message::MappingBrowse(_)
@@ -1566,8 +1535,7 @@ fn is_editor_mutation(message: &Message) -> bool {
             | Message::BatchImportSourceChanged(_)
             | Message::ConnectionFieldChanged(_, _)
             | Message::ConnectionTagsChanged(_)
-            | Message::RemoteBaseChanged(_)
-            | Message::RemoteSuffixChanged(_)
+            | Message::RemotePathChanged(_, _)
             | Message::MountpointChoiceChanged(_)
             | Message::CustomMountpointChanged(_)
             | Message::BrowseMountpoint
@@ -1613,14 +1581,8 @@ fn is_editor_mutation(message: &Message) -> bool {
             | Message::ToggleSettingsConnectionPreferences
             | Message::OpenBatchManagement
             | Message::ImportConnections
+            | Message::Ui(ui::UiMessage::ApplyCachePreset(_))
     )
-}
-
-#[derive(Debug, Clone)]
-struct SettingsMutation {
-    settings: Settings,
-    servers: Vec<ServerConfig>,
-    warning: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1658,6 +1620,33 @@ impl App {
             .map(|draft| draft.language)
             .unwrap_or_else(|| Language::from_value(&self.settings.language));
         Locale::from_preference(preference, self.system_locale)
+    }
+
+    pub(crate) fn is_dark_theme(&self) -> bool {
+        let (mode, _) = effective_appearance(&self.settings, self.settings_draft.as_ref());
+        match mode {
+            AppearanceMode::System => self.system_theme_dark,
+            AppearanceMode::Light => false,
+            AppearanceMode::Dark => true,
+        }
+    }
+
+    fn sync_native_window_themes(&self) -> Task<Message> {
+        let dark = self.is_dark_theme();
+        let mut tasks = Vec::new();
+        if self.main_window_ready {
+            tasks.push(set_native_window_theme(self.main_window, dark));
+        }
+        if let Some(id) = self.transfer_popup {
+            tasks.push(set_native_window_theme(id, dark));
+        }
+        if let Some(id) = self.log_window {
+            tasks.push(set_native_window_theme(id, dark));
+        }
+        if let Some(id) = self.terminal_window {
+            tasks.push(set_native_window_theme(id, dark));
+        }
+        Task::batch(tasks)
     }
 
     fn theme(&self, _window: window::Id) -> Theme {
@@ -1705,8 +1694,11 @@ impl App {
             );
         }
         if self.mount_targets.iter().any(|server| {
-            self.mount_statuses.get(&server.id) == Some(&MountStatus::Mounted)
-                && !self.busy.contains(&server.id)
+            !self.busy.contains(&server.id)
+                && (matches!(
+                    self.mount_status(&server.id),
+                    Some(MountStatus::Mounted | MountStatus::Starting)
+                ) || self.mount_status_unavailable(&server.id))
         }) {
             subscriptions
                 .push(iced::time::every(Duration::from_secs(1)).map(|_| Message::TransferTick));
@@ -1718,7 +1710,16 @@ impl App {
                 iced::time::every(Duration::from_millis(250)).map(|_| Message::UpdateProgressTick),
             );
         }
-        if matches!(self.screen, Screen::ConnectionEditor | Screen::Settings) {
+        subscriptions.push(iced::event::listen_with(window_resize_event));
+        if self.navigation.current() == Screen::Connections
+            && self.connection_list_mode == ConnectionListMode::Browse
+        {
+            subscriptions.push(iced::event::listen_with(connections_cursor_event));
+        }
+        if matches!(
+            self.navigation.current(),
+            Screen::ConnectionEditor | Screen::Settings
+        ) {
             subscriptions.push(iced::event::listen_with(editor_keyboard_event));
         }
         subscriptions.extend(self.interactive_terminals.values().map(|session| {
@@ -1838,6 +1839,7 @@ impl App {
             Screen::Connections
         };
         let (tray_action_sender, tray_actions) = async_channel::unbounded();
+        let startup_problem = !servers_loaded || startup_notice.is_some();
         let mut app = Self {
             paths,
             _instance_lock: instance_lock,
@@ -1866,14 +1868,13 @@ impl App {
             reorder_original: None,
             connection_list_saving: false,
             service,
-            mount_statuses: HashMap::new(),
+            mount_observations: HashMap::new(),
+            status_reads: HashMap::new(),
+            next_status_read: 0,
             busy: HashSet::new(),
             host_key_prompts: VecDeque::new(),
-            transfers: HashMap::new(),
-            transfer_history: HashMap::new(),
-            transfer_errors: HashMap::new(),
             operation_errors: HashMap::new(),
-            transfer_failures: HashMap::new(),
+            mount_feedback: MountFeedbacks::default(),
             transfer_refreshing: false,
             main_window,
             main_window_ready: false,
@@ -1889,19 +1890,13 @@ impl App {
             transfer_popup: None,
             transfer_popup_expanded: false,
             dismissed_popups: HashSet::new(),
-            synced_polls: HashMap::new(),
             notification_tracker: TransferNotificationTracker::default(),
             pending_unmount_after_sync: HashSet::new(),
             confirmed_unmounts: HashSet::new(),
             popup_close_notice_shown: false,
-            screen,
-            connection_draft: None,
-            sai_setup: sai_setup::State::default(),
-            connection_tags_input: String::new(),
-            connection_custom_mountpoint: String::new(),
-            windows_drive_letters: Vec::new(),
-            mountpoint_preflight: MountpointPreflight::NotRequired,
-            mountpoint_preflight_queue: MountpointPreflightQueue::default(),
+            navigation: Navigation::new(screen == Screen::TransferCenter),
+            editor: ConnectionEditor::default(),
+            directory_link: sai_directory_flow::State::default(),
             settings_draft: None,
             log_view: None,
             log_window: None,
@@ -1912,11 +1907,18 @@ impl App {
             terminal_error: None,
             custom_setting: None,
             editor_saving: false,
-            ssh_import_loading: false,
-            ssh_import_plan: None,
-            ssh_import_actions: Vec::new(),
+            mount_after_save_server_id: None,
             pending_delete: None,
             settings_recovery_dialog,
+            program_log: {
+                let mut log = program_log::ProgramLog::new(locale);
+                if !startup_problem {
+                    log.info(status.clone());
+                } else {
+                    log.warning(status.clone());
+                }
+                log
+            },
             status,
             status_generation: 0,
             update_health,
@@ -1932,24 +1934,26 @@ impl App {
             dependency_checking: false,
             win_fsp_install_pending: false,
             win_fsp_pending_mounts: HashSet::new(),
-            capacities: HashMap::new(),
-            capacity_errors: HashSet::new(),
             capacity_refreshing: false,
             capacity_refresh_pending: false,
+            ui: ui::UiState::default(),
         };
         let mut tasks = vec![
             open_window.map(Message::MainWindowOpened),
-            app.status_task(StatusPublishPolicy::Initial),
+            app.status_task(StatusPublishPolicy::Initial, None),
         ];
         if screen == Screen::TransferCenter {
             tasks.push(app.transfer_task());
         }
+        if let AppCommand::OpenSaiDirectory(directory) = initial_command {
+            tasks.push(app.open_sai_directory(directory));
+        }
         #[cfg(windows)]
         if app.paths.config_dir == AppPaths::legacy_windows().config_dir {
-            app.status = match app.locale() {
+            app.status = app.program_log.info(match app.locale() {
                 Locale::English => "Using the previous data directory while mounts or an update are active. Unmount and restart to move data into the single ssh-mountmate folder.",
                 Locale::Chinese => "当前挂载或更新仍使用旧数据目录。取消挂载并重启后，会迁入统一的 ssh-mountmate 文件夹。",
-            }.into();
+            }.into());
         }
         if app.settings.auto_check_updates {
             app.update_checking = true;
@@ -1969,7 +1973,7 @@ impl App {
         if self.editor_saving && is_editor_mutation(&message) {
             return Task::none();
         }
-        if self.sai_setup.in_progress()
+        if self.editor.sai.in_progress()
             && is_editor_mutation(&message)
             && !matches!(
                 message,
@@ -1978,11 +1982,10 @@ impl App {
         {
             return Task::none();
         }
-        if let Some(draft) = &self.connection_draft {
+        if let Some(draft) = &self.editor.draft {
             let row = match &message {
                 Message::RemoveMountMapping(i)
-                | Message::MappingRemoteBaseChanged(i, _)
-                | Message::MappingRemoteSuffixChanged(i, _)
+                | Message::RemotePathChanged(MappingRow::Additional(i), _)
                 | Message::MappingLocalChanged(i, _)
                 | Message::MappingLocalChoice(i, _)
                 | Message::MappingBrowse(i) => Some(*i),
@@ -1992,8 +1995,7 @@ impl App {
             let path_message = matches!(
                 message,
                 Message::RemovePrimaryMapping
-                    | Message::RemoteBaseChanged(_)
-                    | Message::RemoteSuffixChanged(_)
+                    | Message::RemotePathChanged(MappingRow::Primary, _)
                     | Message::MountpointChoiceChanged(_)
                     | Message::CustomMountpointChanged(_)
                     | Message::BrowseMountpoint
@@ -2015,13 +2017,15 @@ impl App {
                     && !path_message
                     && row.is_none()
                     && !matches!(message, Message::CancelEditor | Message::AddMountMapping)
+                    && !matches!(&message, Message::SaiSetup(inner) if self.editor.sai.allows_while_mounted(inner))
                 {
                     return Task::none();
                 }
             }
         }
         if self
-            .connection_draft
+            .editor
+            .draft
             .as_ref()
             .is_some_and(|d| d.source == ConnectionSource::SshConfig)
             && source_config_mutation(&message)
@@ -2029,31 +2033,111 @@ impl App {
             return Task::none();
         }
         let task = self.update_message(message);
-        if self.screen != Screen::ConnectionEditor
-            || self.connection_draft.as_ref().is_none_or(|draft| {
+        if self.navigation.context() != Screen::ConnectionEditor
+            || self.editor.draft.as_ref().is_none_or(|draft| {
                 draft.source != ConnectionSource::SaiCluster
                     || draft
                         .editing_id
                         .as_deref()
-                        .is_some_and(|id| !self.can_modify(id))
+                        .is_some_and(|id| !self.can_modify(id) && !self.editor.sai.directory_only())
             })
         {
-            self.sai_setup.reset();
+            self.editor.sai.reset();
         }
         self.sync_tray();
-        task
+        self.program_log.set_locale(self.locale());
+        let resumed = self
+            .directory_link
+            .follow_editor(&self.editor.sai, &self.paths);
+        Task::batch([task, resumed.map(Message::DirectoryLink)])
     }
 
     fn update_message(&mut self, message: Message) -> Task<Message> {
         let locale = self.locale();
         match message {
+            Message::Ui(ui_message) => match ui_message {
+                ui::UiMessage::ToggleTopMenu => {
+                    self.ui.expanded_row_menu = None;
+                    self.ui.row_menu_anchor_y = None;
+                    self.ui.top_menu_open = !self.ui.top_menu_open;
+                }
+                ui::UiMessage::CloseMenus => self.ui.close_overlays(),
+                ui::UiMessage::ToggleSearch => {
+                    self.ui.top_menu_open = false;
+                    self.ui.search_expanded = !self.ui.search_expanded;
+                    if !self.ui.search_expanded {
+                        self.connection_search.clear();
+                    }
+                }
+                ui::UiMessage::ClearConnectionFilters => {
+                    self.connection_search.clear();
+                    self.connection_tag_filter = None;
+                }
+                ui::UiMessage::ToggleRowMenu(id) => {
+                    self.ui.top_menu_open = false;
+                    if self.ui.expanded_row_menu.as_deref() == Some(id.as_str()) {
+                        self.ui.expanded_row_menu = None;
+                        self.ui.row_menu_anchor_y = None;
+                    } else {
+                        self.ui.expanded_row_menu = Some(id);
+                        self.ui.row_menu_anchor_y = self.ui.last_cursor_y;
+                    }
+                }
+                ui::UiMessage::MainCursorMoved { window, y } => {
+                    if window == self.main_window {
+                        self.ui.last_cursor_y = Some(y);
+                    }
+                }
+                ui::UiMessage::MainWindowResized { window, height } => {
+                    if window == self.main_window && height > 0.0 {
+                        self.ui.main_window_height = height;
+                    }
+                }
+                ui::UiMessage::DragTransferPopup(id) => {
+                    return window::drag(id);
+                }
+                ui::UiMessage::ToggleEditorAdvanced => {
+                    self.ui.editor_advanced_open = !self.ui.editor_advanced_open;
+                }
+                ui::UiMessage::SelectSettingsSection(section) => {
+                    self.ui.settings_section = section;
+                }
+                ui::UiMessage::ToggleSettingsCustomCache => {
+                    self.ui.settings_custom_cache_open = !self.ui.settings_custom_cache_open;
+                }
+                ui::UiMessage::ApplyCachePreset(preset) => {
+                    if let Some(draft) = &mut self.settings_draft {
+                        preset.apply(draft);
+                    }
+                }
+                ui::UiMessage::AddConnectionWithSource(source) => {
+                    self.ui.close_overlays();
+                    let open_task = self.update(Message::AddConnection);
+                    let source_task = self.update(Message::ConnectionSourceChanged(source));
+                    return Task::batch([open_task, source_task]);
+                }
+                ui::UiMessage::ToggleDiagnosticLog => {
+                    self.ui.close_overlays();
+                    return self
+                        .program_log
+                        .update(program_log::Message::Toggle)
+                        .map(Message::ProgramLog);
+                }
+            },
+            Message::ProgramLog(message) => {
+                return self.program_log.update(message).map(Message::ProgramLog);
+            }
             Message::UpdateProgressTick => {}
             Message::FocusEditorField { window, backwards } => {
                 if window == self.main_window
                     && !self.editor_saving
-                    && matches!(self.screen, Screen::ConnectionEditor | Screen::Settings)
+                    && matches!(
+                        self.navigation.current(),
+                        Screen::ConnectionEditor | Screen::Settings
+                    )
                 {
-                    let scope = if self.screen == Screen::Settings && self.custom_setting.is_some()
+                    let scope = if self.navigation.current() == Screen::Settings
+                        && self.custom_setting.is_some()
                     {
                         CUSTOM_SETTING_FOCUS_SCOPE
                     } else {
@@ -2065,8 +2149,24 @@ impl App {
                 }
             }
             Message::AppCommand(command) => {
+                self.ui.close_overlays();
                 diagnostic_trace(&format!("app received {command:?}"));
                 return self.handle_app_command(command);
+            }
+            Message::DirectoryLink(message) => {
+                if self.directory_link.signing_out(&message) {
+                    self.editor.sai.reset();
+                }
+                if sai_directory_flow::State::cleanup_failed(&message) {
+                    self.status = self
+                        .program_log
+                        .error(sai_directory_open::OpenError::Cleanup.message(locale));
+                }
+                let task = self.directory_link.update(message, &self.paths, locale);
+                if self.directory_link.ready_to_exit() {
+                    return iced::exit();
+                }
+                return task.map(Message::DirectoryLink);
             }
             Message::TrayAction(action) => return self.handle_tray_action(action),
             Message::InteractiveTick => return self.poll_interactive_terminals(),
@@ -2089,7 +2189,9 @@ impl App {
                 match result {
                     Ok(true) => {
                         session.lifecycle = InteractiveTerminalLifecycle::Ready;
-                        self.status = locale.text(TextKey::InteractiveTerminalReady).into();
+                        self.status = self
+                            .program_log
+                            .info(locale.text(TextKey::InteractiveTerminalReady).into());
                         if interactive_mount_resume_once(
                             session.queued_mount,
                             session.resume_sent,
@@ -2109,7 +2211,7 @@ impl App {
                                 .collect();
                             return Task::batch(ids.into_iter().map(|id| {
                                 self.pending_interactive_mounts.remove(&id);
-                                self.start_mount_operation(id, Some(MountOperation::Mount))
+                                self.start_mount_operation(id, MountOperation::Mount)
                             }));
                         }
                     }
@@ -2121,7 +2223,9 @@ impl App {
                         session.lifecycle = InteractiveTerminalLifecycle::Failed;
                         session.queued_mount = false;
                         self.terminal_error = Some((id, error));
-                        self.status = locale.text(TextKey::InteractiveTerminalFailed).into();
+                        self.status = self
+                            .program_log
+                            .error(locale.text(TextKey::InteractiveTerminalFailed).into());
                     }
                 }
             }
@@ -2129,7 +2233,7 @@ impl App {
             Message::TerminalWindowOpened(id) => {
                 if self.terminal_window == Some(id) {
                     diagnostic_trace(&format!("interactive terminal window opened {id:?}"));
-                    return Task::none();
+                    return set_native_window_theme(id, self.is_dark_theme());
                 }
             }
             Message::OpenInteractiveTerminal(id) => return self.open_terminal_window(id),
@@ -2163,7 +2267,9 @@ impl App {
                         )
                     {
                         health_confirmed = false;
-                        self.status = format!("Update health confirmation failed: {error}");
+                        self.status = self
+                            .program_log
+                            .error(format!("Update health confirmation failed: {error}"));
                     }
                     let native_smoke = native_integration_smoke_enabled();
                     let progress = if native_smoke {
@@ -2174,7 +2280,10 @@ impl App {
                     } else {
                         self.global_progress_state()
                     };
-                    let mut tasks = vec![set_native_global_progress(id, progress)];
+                    let mut tasks = vec![
+                        set_native_global_progress(id, progress),
+                        set_native_window_theme(id, self.is_dark_theme()),
+                    ];
                     if !self.update_cleanup_started {
                         self.update_cleanup_started = true;
                         if health_confirmed {
@@ -2238,26 +2347,27 @@ impl App {
             }
             Message::SettingsRecoveryDialogClosed => {}
             Message::Refresh if self.connection_list_mode == ConnectionListMode::Reorder => {
-                self.status = match locale {
+                self.status = self.program_log.info(match locale {
                     Locale::English => "Save or cancel the current order before refreshing".into(),
                     Locale::Chinese => "请先保存或取消当前排序，再刷新".into(),
-                };
+                });
             }
-            Message::Refresh => match storage::load_servers(&self.paths) {
-                Ok(servers) => {
-                    self.servers = servers;
-                    self.mount_targets = self
-                        .servers
-                        .iter()
-                        .flat_map(ServerConfig::mount_targets)
-                        .collect();
-                    self.selected_connections
-                        .retain(|id| self.servers.iter().any(|server| server.id == *id));
-                    self.status = locale.text(TextKey::RefreshingMountStatus).into();
-                    return self.status_task(StatusPublishPolicy::UserRefresh);
+            Message::Refresh => {
+                self.ui.close_overlays();
+                match storage::load_servers(&self.paths) {
+                    Ok(servers) => {
+                        self.servers = servers;
+                        self.refresh_mount_targets();
+                        self.selected_connections
+                            .retain(|id| self.servers.iter().any(|server| server.id == *id));
+                        self.status = self
+                            .program_log
+                            .info(locale.text(TextKey::RefreshingMountStatus).into());
+                        return self.status_task(StatusPublishPolicy::UserRefresh, None);
+                    }
+                    Err(error) => self.status = self.program_log.error(error.to_string()),
                 }
-                Err(error) => self.status = error.to_string(),
-            },
+            }
             Message::RefreshFinished {
                 generation,
                 expected_status,
@@ -2272,8 +2382,10 @@ impl App {
                     return Task::none();
                 }
                 match result {
-                    Ok(result) => self.status = locale.refresh_complete(&result),
-                    Err(error) => self.status = error,
+                    Ok(result) => {
+                        self.status = self.program_log.info(locale.refresh_complete(&result))
+                    }
+                    Err(error) => self.status = self.program_log.error(error),
                 }
             }
             Message::StatusesLoaded {
@@ -2284,15 +2396,32 @@ impl App {
             } => {
                 let mut errors = Vec::new();
                 let mut unmounted = Vec::new();
-                for (id, result) in results {
+                let mut unreadable = Vec::new();
+                let mut recovered = false;
+                for (id, request, result) in results {
+                    let was_unavailable = self.mount_status_unavailable(&id);
+                    let Some(result) = accept_mount_observation(
+                        &id,
+                        request,
+                        result,
+                        &self.busy,
+                        &mut self.status_reads,
+                        &mut self.mount_observations,
+                    ) else {
+                        continue;
+                    };
                     match result {
                         Ok(status) => {
-                            self.mount_statuses.insert(id.clone(), status);
-                            if status == MountStatus::Unmounted {
+                            if matches!(status, MountStatus::Unmounted | MountStatus::Stale) {
                                 unmounted.push(id);
+                            } else if was_unavailable && status == MountStatus::Mounted {
+                                recovered = true;
                             }
                         }
-                        Err(error) => errors.push(error),
+                        Err(error) => {
+                            unreadable.push(id);
+                            errors.push(error);
+                        }
                     }
                 }
                 let can_publish = match (generation, expected_status.as_deref()) {
@@ -2312,15 +2441,26 @@ impl App {
                     locale,
                     can_publish,
                 ) {
-                    self.status = status;
+                    self.status = self.program_log.publish(
+                        if errors.is_empty() {
+                            LogLevel::Info
+                        } else {
+                            LogLevel::Error
+                        },
+                        status,
+                    );
                 }
                 let mut tasks: Vec<_> = unmounted
                     .iter()
-                    .map(|id| self.close_popups_for_server(id))
+                    .map(|id| self.clear_mount_feedback(id))
                     .collect();
-                for id in &unmounted {
-                    self.capacities.remove(id);
-                    self.capacity_errors.remove(id);
+                tasks.extend(
+                    unreadable
+                        .iter()
+                        .map(|id| self.invalidate_unreadable_mount_feedback(id)),
+                );
+                if recovered {
+                    tasks.push(self.transfer_task());
                 }
                 tasks.push(self.capacity_task());
                 tasks.push(set_native_global_progress(
@@ -2329,68 +2469,107 @@ impl App {
                 ));
                 return Task::batch(tasks);
             }
-            Message::TransferTick => return self.transfer_task(),
+            Message::TransferTick => {
+                let starting = self
+                    .mount_targets
+                    .iter()
+                    .filter(|target| {
+                        self.mount_status(&target.id) == Some(MountStatus::Starting)
+                            || self.mount_status_unavailable(&target.id)
+                    })
+                    .map(|target| target.id.clone())
+                    .collect();
+                return Task::batch([
+                    self.transfer_task(),
+                    self.status_task(StatusPublishPolicy::Silent, Some(starting)),
+                ]);
+            }
+            Message::CheckMount(id) => {
+                return self.status_task(StatusPublishPolicy::Silent, Some(vec![id]));
+            }
+            Message::MountRequested(id, operation) => {
+                return self.start_mount_operation(id, operation);
+            }
             Message::CapacityTick => return self.capacity_task(),
             Message::CapacitiesLoaded(results) => {
                 self.capacity_refreshing = false;
-                for (id, result) in results {
+                let mut recheck = Vec::new();
+                for (request, result) in results {
+                    if self.mount_status_unavailable(&request.id) {
+                        continue;
+                    }
+                    let Some(state) = self.mount_feedback.accept(&request) else {
+                        continue;
+                    };
                     match result {
                         Ok(Some(capacity)) => {
-                            self.capacities.insert(id.clone(), capacity);
-                            self.capacity_errors.remove(&id);
+                            state.capacity = Some(capacity);
+                            state.capacity_failed = false;
                         }
                         Ok(None) => {
-                            self.capacities.remove(&id);
-                            self.capacity_errors.insert(id);
+                            state.capacity = None;
+                            state.capacity_failed = true;
+                            recheck.push(request.id);
                         }
                         Err(_) => {
-                            self.capacity_errors.insert(id);
+                            state.capacity_failed = true;
+                            recheck.push(request.id);
                         }
                     }
                 }
                 if self.capacity_refresh_pending {
                     self.capacity_refresh_pending = false;
-                    return self.capacity_task();
+                    return Task::batch([
+                        self.capacity_task(),
+                        self.status_task(StatusPublishPolicy::Silent, Some(recheck)),
+                    ]);
                 }
+                return self.status_task(StatusPublishPolicy::Silent, Some(recheck));
             }
             Message::TransfersLoaded(results) => {
                 self.transfer_refreshing = false;
                 let previous_active = self.active_transfer_ids();
                 let mut notifications = Vec::new();
-                for (id, result) in results {
+                let mut recheck = Vec::new();
+                for (request, result) in results {
+                    if self.mount_status_unavailable(&request.id) {
+                        continue;
+                    }
+                    let Some(state) = self.mount_feedback.accept(&request) else {
+                        continue;
+                    };
+                    let id = request.id;
                     match result {
                         Ok(snapshot) => {
-                            let snapshot = self.smooth_transfer_snapshot(&id, snapshot);
-                            self.transfer_failures.remove(&id);
-                            let synced_polls = if snapshot.synced {
-                                let polls = self.synced_polls.entry(id.clone()).or_default();
-                                *polls = polls.saturating_add(1);
-                                *polls
-                            } else {
-                                self.synced_polls.remove(&id);
-                                0
-                            };
+                            let (snapshot, synced_polls) = state.transfers.update(snapshot);
                             let display_name = self
                                 .mount_targets
                                 .iter()
                                 .find(|server| server.id == id)
-                                .map(|server| server.display_name().to_owned())
-                                .unwrap_or_else(|| id.clone());
+                                .map(|server| server.display_name())
+                                .unwrap_or(&id);
                             notifications.extend(self.notification_tracker.observe(
                                 &id,
-                                &display_name,
-                                &snapshot,
+                                display_name,
+                                snapshot,
                                 synced_polls,
                                 locale,
                             ));
-                            self.transfers.insert(id.clone(), snapshot);
-                            self.transfer_errors.remove(&id);
                         }
                         Err(error) => {
-                            let failures = self.transfer_failures.entry(id.clone()).or_default();
-                            *failures = failures.saturating_add(1);
-                            if transfer_failure_is_visible(*failures) {
-                                self.transfer_errors.insert(id, error);
+                            recheck.push(id.clone());
+                            if state.transfers.fail(error.clone()) {
+                                let name = self
+                                    .mount_targets
+                                    .iter()
+                                    .find(|server| server.id == id)
+                                    .map_or(id.as_str(), ServerConfig::display_name);
+                                self.program_log.warning(match locale {
+                                    Locale::English => {
+                                        format!("{name}: Transfer status unavailable: {error}")
+                                    }
+                                    Locale::Chinese => format!("{name}：无法获取传输状态：{error}"),
+                                });
                             }
                         }
                     }
@@ -2405,13 +2584,7 @@ impl App {
                 let ready_unmounts = self
                     .pending_unmount_after_sync
                     .iter()
-                    .filter(|id| {
-                        self.transfers
-                            .get(*id)
-                            .is_some_and(|snapshot| snapshot.synced)
-                            && self.synced_polls.get(*id).copied().unwrap_or(0) >= 2
-                            && !self.transfer_errors.contains_key(*id)
-                    })
+                    .filter(|id| self.mount_feedback.synced(id))
                     .cloned()
                     .collect::<Vec<_>>();
                 for id in &ready_unmounts {
@@ -2421,12 +2594,24 @@ impl App {
                 let mut tasks = vec![
                     self.reconcile_transfer_popups(),
                     set_native_global_progress(self.main_window, self.global_progress_state()),
+                    self.status_task(StatusPublishPolicy::Silent, Some(recheck)),
                 ];
                 tasks.extend(
                     ready_unmounts
                         .into_iter()
-                        .map(|id| self.start_mount_operation(id, Some(MountOperation::Unmount))),
+                        .map(|id| self.start_mount_operation(id, MountOperation::Unmount)),
                 );
+                for notification in &notifications {
+                    let level = if notification.level == NativeNotificationLevel::Error {
+                        LogLevel::Error
+                    } else {
+                        LogLevel::Info
+                    };
+                    self.program_log.publish(
+                        level,
+                        format!("{}: {}", notification.title, notification.body),
+                    );
+                }
                 tasks.extend(notifications.into_iter().map(show_native_notification));
                 return Task::batch(tasks);
             }
@@ -2441,28 +2626,10 @@ impl App {
                     "shared transfer popup opened for {} connection(s) {id:?}",
                     self.active_transfer_ids().len()
                 ));
-                return configure_popup_window(id, transfer_popup_size(false));
-            }
-            Message::ClosePopup(id) => {
-                let mut tasks = vec![window::close(id)];
-                if self.transfer_popup == Some(id) {
-                    self.dismissed_popups.extend(self.active_transfer_ids());
-                    self.transfer_popup = None;
-                    self.transfer_popup_expanded = false;
-                    if !self.popup_close_notice_shown {
-                        self.popup_close_notice_shown = true;
-                        self.status = match locale {
-                            Locale::English => {
-                                "Transfer window hidden; uploads continue in the background".into()
-                            }
-                            Locale::Chinese => "传输窗口已隐藏；上传仍在后台继续".into(),
-                        };
-                        tasks.push(show_native_notification(background_transfer_notification(
-                            locale,
-                        )));
-                    }
-                }
-                return Task::batch(tasks);
+                return Task::batch([
+                    configure_popup_window(id, transfer_popup_size(false)),
+                    set_native_window_theme(id, self.is_dark_theme()),
+                ]);
             }
             Message::TogglePopupDetails => {
                 let Some(id) = self.transfer_popup else {
@@ -2481,12 +2648,12 @@ impl App {
                 self.transfer_popup_expanded = false;
                 if !self.popup_close_notice_shown {
                     self.popup_close_notice_shown = true;
-                    self.status = match locale {
+                    self.status = self.program_log.info(match locale {
                         Locale::English => {
                             "Transfer window hidden; uploads continue in the background".into()
                         }
                         Locale::Chinese => "传输窗口已隐藏；上传仍在后台继续".into(),
-                    };
+                    });
                     return Task::batch([
                         window::close(id),
                         show_native_notification(background_transfer_notification(locale)),
@@ -2508,7 +2675,7 @@ impl App {
             Message::ExitDecision(confirmed) => {
                 self.exit_confirmation_open = false;
                 if confirmed {
-                    return iced::exit();
+                    return self.finish_exit();
                 }
             }
             Message::WindowClosed(id) if id == self.main_window => {
@@ -2516,7 +2683,7 @@ impl App {
                 self.main_window_ready = false;
                 self.main_window_opening = false;
                 if self.tray.is_none() {
-                    return iced::exit();
+                    return self.finish_exit();
                 }
             }
             Message::WindowClosed(id) => {
@@ -2536,46 +2703,65 @@ impl App {
                 if self.connection_list_saving || self.editor_saving {
                     return Task::none();
                 }
+                self.ui.close_overlays();
+                self.ui.editor_advanced_open = false;
                 let mut draft = ConnectionDraft::default();
-                self.sai_setup.reset();
+                self.editor.sai.reset();
                 draft.ssh_config_path = default_ssh_config_path().display().to_string();
-                self.connection_draft = Some(draft);
-                self.windows_drive_letters = available_windows_drive_letters();
-                self.connection_tags_input.clear();
-                self.connection_custom_mountpoint.clear();
+                self.editor.draft = Some(draft);
+                self.editor.tags_input.clear();
+                self.editor.custom_mountpoint.clear();
                 self.invalidate_mountpoint_preflight();
-                self.ssh_import_plan = None;
-                self.ssh_import_actions.clear();
-                self.screen = Screen::ConnectionEditor;
-                self.status = locale.text(TextKey::NewConnection).into();
+                self.editor.import_plan = None;
+                self.editor.import_actions.clear();
+                self.editor.notice = None;
+                self.navigation.show(Screen::ConnectionEditor);
+                self.status = self
+                    .program_log
+                    .info(locale.text(TextKey::NewConnection).into());
+                match available_windows_drive_letters() {
+                    Ok(drives) => self.editor.drives = drives,
+                    Err(error) => {
+                        self.editor.drives.clear();
+                        self.status = self.program_log.error(error.to_string());
+                    }
+                }
                 return scoped_focus(EDITOR_FOCUS_SCOPE, "connection-name");
             }
             Message::ConnectionSearchChanged(value) => self.connection_search = value,
-            Message::ConnectionSortMenuChanged(action) => match action {
-                ConnectionSortMenuAction::Sort(value) => self.connection_sort = value,
-                ConnectionSortMenuAction::AdjustSavedOrder => {
-                    return self.update(Message::ConnectionListModeChanged(
-                        ConnectionListMode::Reorder,
-                    ));
+            Message::ConnectionSortMenuChanged(action) => {
+                self.ui.close_overlays();
+                match action {
+                    ConnectionSortMenuAction::Sort(value) => self.connection_sort = value,
+                    ConnectionSortMenuAction::AdjustSavedOrder => {
+                        return self.update(Message::ConnectionListModeChanged(
+                            ConnectionListMode::Reorder,
+                        ));
+                    }
                 }
-            },
+            }
             Message::ConnectionTagFilterChanged(tag) => self.connection_tag_filter = tag,
             Message::ConnectionListModeChanged(mode) => {
                 if self.connection_list_saving || self.editor_saving {
                     return Task::none();
                 }
+                self.ui.close_overlays();
+                if mode == self.connection_list_mode {
+                    return Task::none();
+                }
+                if self.connection_list_mode == ConnectionListMode::Reorder {
+                    self.restore_reorder_original();
+                }
                 if mode == ConnectionListMode::Reorder {
-                    self.reorder_original = Some(
+                    self.reorder_original.get_or_insert_with(|| {
                         self.servers
                             .iter()
                             .map(|server| server.id.clone())
-                            .collect(),
-                    );
+                            .collect()
+                    });
                     self.connection_sort = ConnectionSort::SavedOrder;
                     self.connection_search.clear();
                     self.connection_tag_filter = None;
-                } else if self.connection_list_mode == ConnectionListMode::Reorder {
-                    self.reorder_original = None;
                 }
                 self.connection_list_mode = mode;
                 self.selected_connections.clear();
@@ -2628,7 +2814,7 @@ impl App {
                 ) {
                     Ok(tag) => tag,
                     Err(error) => {
-                        self.status = error;
+                        self.status = self.program_log.error(error);
                         return Task::none();
                     }
                 };
@@ -2652,7 +2838,7 @@ impl App {
                 let updates = match updates {
                     Ok(updates) => updates,
                     Err(error) => {
-                        self.status = error;
+                        self.status = self.program_log.error(error);
                         return Task::none();
                     }
                 };
@@ -2738,11 +2924,7 @@ impl App {
                 Ok(servers) => {
                     self.connection_list_saving = false;
                     self.servers = servers;
-                    self.mount_targets = self
-                        .servers
-                        .iter()
-                        .flat_map(ServerConfig::mount_targets)
-                        .collect();
+                    self.refresh_mount_targets();
                     if self.connection_tag_filter.as_ref().is_some_and(|filter| {
                         !self
                             .servers
@@ -2753,14 +2935,14 @@ impl App {
                     }
                     self.batch_tag_input.clear();
                     self.batch_existing_tag = None;
-                    self.status = match locale {
+                    self.status = self.program_log.info(match locale {
                         Locale::English => "Connection changes saved".into(),
                         Locale::Chinese => "连接修改已保存".into(),
-                    };
+                    });
                 }
                 Err(error) => {
                     self.connection_list_saving = false;
-                    self.status = error;
+                    self.status = self.program_log.error(error);
                 }
             },
             Message::BatchMountSelected => {
@@ -2784,13 +2966,9 @@ impl App {
                     .map(|s| s.id.clone())
                     .filter(|id| self.paths.state_file(id).exists())
                     .collect::<Vec<_>>();
-                let (unsafe_ids, safe_ids): (Vec<_>, Vec<_>) = ids.into_iter().partition(|id| {
-                    unmount_needs_confirmation(
-                        self.transfers.get(id),
-                        self.transfer_errors.contains_key(id),
-                        self.synced_polls.get(id).copied().unwrap_or(0),
-                    )
-                });
+                let (unsafe_ids, safe_ids): (Vec<_>, Vec<_>) = ids
+                    .into_iter()
+                    .partition(|id| !self.mount_feedback.synced(id));
                 let mut tasks = Vec::new();
                 for id in safe_ids {
                     tasks.push(self.handle_mount_command(id, MountOperation::Unmount));
@@ -2841,20 +3019,23 @@ impl App {
                 match result {
                     Ok(outcome) => {
                         self.servers = outcome.servers;
-                        self.mount_targets = self
-                            .servers
-                            .iter()
-                            .flat_map(ServerConfig::mount_targets)
-                            .collect();
-                        self.status = match outcome.warning {
-                            Some(warning) => warning,
-                            None => match locale {
-                                Locale::English => "Login startup preferences saved".into(),
-                                Locale::Chinese => "登录自启设置已保存".into(),
+                        self.refresh_mount_targets();
+                        self.status = self.program_log.publish(
+                            if outcome.warning.is_some() {
+                                LogLevel::Warning
+                            } else {
+                                LogLevel::Info
                             },
-                        };
+                            match outcome.warning {
+                                Some(warning) => warning,
+                                None => match locale {
+                                    Locale::English => "Login startup preferences saved".into(),
+                                    Locale::Chinese => "登录自启设置已保存".into(),
+                                },
+                            },
+                        );
                     }
-                    Err(error) => self.status = error,
+                    Err(error) => self.status = self.program_log.error(error),
                 }
             }
             Message::BatchDeleteSelected => {
@@ -2866,7 +3047,9 @@ impl App {
                     return Task::none();
                 }
                 if ids.iter().any(|id| !self.can_modify(id)) {
-                    self.status = locale.text(TextKey::UnmountBeforeRemove).into();
+                    self.status = self
+                        .program_log
+                        .warning(locale.text(TextKey::UnmountBeforeRemove).into());
                     return Task::none();
                 }
                 let mut selected_names = ids
@@ -2934,10 +3117,10 @@ impl App {
                     .cloned()
                     .collect::<Vec<_>>();
                 self.busy.extend(ids.iter().cloned());
-                self.status = match locale {
+                self.status = self.program_log.info(match locale {
                     Locale::English => format!("Removing {} connection(s)...", ids.len()),
                     Locale::Chinese => format!("正在删除 {} 个连接…", ids.len()),
-                };
+                });
                 let paths = self.paths.clone();
                 let result_ids = ids.clone();
                 return Task::perform(
@@ -2995,20 +3178,23 @@ impl App {
                     Ok(outcome) => {
                         let terminal_task = self.reconcile_interactive_sessions(&outcome.servers);
                         self.servers = outcome.servers;
-                        self.mount_targets = self
-                            .servers
-                            .iter()
-                            .flat_map(ServerConfig::mount_targets)
-                            .collect();
+                        self.refresh_mount_targets();
                         self.selected_connections
                             .retain(|id| self.servers.iter().any(|server| server.id == *id));
-                        self.status = outcome.warning.unwrap_or_else(|| match locale {
-                            Locale::English => "Selected connections removed".into(),
-                            Locale::Chinese => "所选连接已删除".into(),
-                        });
+                        self.status = self.program_log.publish(
+                            if outcome.warning.is_some() {
+                                LogLevel::Warning
+                            } else {
+                                LogLevel::Info
+                            },
+                            outcome.warning.unwrap_or_else(|| match locale {
+                                Locale::English => "Selected connections removed".into(),
+                                Locale::Chinese => "所选连接已删除".into(),
+                            }),
+                        );
                         return Task::batch([terminal_task, self.reconcile_startup_task()]);
                     }
-                    Err(error) => self.status = error,
+                    Err(error) => self.status = self.program_log.error(error),
                 }
             }
             Message::MoveConnection(id, direction) => {
@@ -3062,39 +3248,24 @@ impl App {
                 if self.connection_list_saving {
                     return Task::none();
                 }
-                if let Some(original) = self.reorder_original.take() {
-                    let by_id = self
-                        .servers
-                        .iter()
-                        .cloned()
-                        .map(|server| (server.id.clone(), server))
-                        .collect::<HashMap<_, _>>();
-                    self.servers = original
-                        .into_iter()
-                        .filter_map(|id| by_id.get(&id).cloned())
-                        .collect();
-                }
+                self.restore_reorder_original();
                 self.connection_list_mode = ConnectionListMode::Browse;
             }
             Message::ConnectionsReordered(result) => match result {
                 Ok(servers) => {
                     self.connection_list_saving = false;
                     self.servers = servers;
-                    self.mount_targets = self
-                        .servers
-                        .iter()
-                        .flat_map(ServerConfig::mount_targets)
-                        .collect();
+                    self.refresh_mount_targets();
                     self.reorder_original = None;
                     self.connection_list_mode = ConnectionListMode::Browse;
-                    self.status = match locale {
+                    self.status = self.program_log.info(match locale {
                         Locale::English => "Custom order saved".into(),
                         Locale::Chinese => "自定义排序已保存".into(),
-                    };
+                    });
                 }
                 Err(error) => {
                     self.connection_list_saving = false;
-                    self.status = error;
+                    self.status = self.program_log.error(error);
                 }
             },
             Message::SettingsConnectionStartupChanged(id, value) => {
@@ -3118,59 +3289,38 @@ impl App {
                     return Task::none();
                 }
                 self.settings_draft = None;
-                self.screen = Screen::Connections;
+                self.navigation.show(Screen::Connections);
                 self.connection_list_mode = ConnectionListMode::Batch;
                 self.selected_connections.clear();
-                self.status = match locale {
+                self.status = self.program_log.info(match locale {
                     Locale::English => "Batch connection management".into(),
                     Locale::Chinese => "批量管理连接".into(),
-                };
+                });
             }
             Message::OpenTransfers => {
-                self.screen = Screen::TransferCenter;
-                self.status = locale.text(TextKey::TransferCenter).into();
-                return self.transfer_task();
+                self.ui.close_overlays();
+                return self.open_transfer_center();
             }
             Message::CloseTransfers => {
-                if !self.active_transfer_ids().is_empty() {
-                    let description = match locale {
-                        Locale::English => {
-                            "Uploads are still pending. Closing the transfer center only hides this view; transfers continue in the background and mounted drives must remain available. Close the view?"
+                self.navigation.close_transfers();
+                self.status = self
+                    .program_log
+                    .info(if self.active_transfer_ids().is_empty() {
+                        locale.text(TextKey::Ready).into()
+                    } else {
+                        match locale {
+                            Locale::English => "Uploads continue in the background".into(),
+                            Locale::Chinese => "上传仍在后台继续".into(),
                         }
-                        Locale::Chinese => {
-                            "仍有待上传任务。关闭传输中心只会隐藏此页面，传输仍在后台继续，挂载必须保持可用。是否关闭此页面？"
-                        }
-                    };
-                    return Task::perform(
-                        async move {
-                            rfd::AsyncMessageDialog::new()
-                                .set_title(APP_NAME)
-                                .set_description(description)
-                                .set_buttons(rfd::MessageButtons::YesNo)
-                                .show()
-                                .await
-                        },
-                        Message::CloseTransfersDecision,
-                    );
-                }
-                self.screen = Screen::Connections;
-                self.status = locale.text(TextKey::Ready).into();
-            }
-            Message::CloseTransfersDecision(result) => {
-                if result == rfd::MessageDialogResult::Yes {
-                    self.screen = Screen::Connections;
-                    self.status = match locale {
-                        Locale::English => {
-                            "Transfer center hidden; uploads continue in the background".into()
-                        }
-                        Locale::Chinese => "传输中心已隐藏；上传仍在后台继续".into(),
-                    };
-                }
+                    });
             }
             Message::OpenSettings => {
                 if self.connection_list_saving || self.editor_saving {
                     return Task::none();
                 }
+                self.ui.close_overlays();
+                self.ui.settings_section = ui::SettingsSection::General;
+                self.ui.settings_custom_cache_open = false;
                 let mut draft = SettingsDraft::from_settings(&self.settings);
                 draft.connection_preferences = self
                     .servers
@@ -3180,8 +3330,8 @@ impl App {
                     })
                     .collect();
                 self.settings_draft = Some(draft);
-                self.screen = Screen::Settings;
-                self.status = locale.text(TextKey::Settings).into();
+                self.navigation.show(Screen::Settings);
+                self.status = self.program_log.info(locale.text(TextKey::Settings).into());
                 self.dependency_checking = true;
                 return Task::batch([
                     self.dependency_check_task(),
@@ -3191,7 +3341,10 @@ impl App {
             Message::OpenLogChooser => return self.open_log_window(None),
             Message::LogWindowOpened(id) => {
                 if self.log_window == Some(id) {
-                    return window::gain_focus(id);
+                    return Task::batch([
+                        window::gain_focus(id),
+                        set_native_window_theme(id, self.is_dark_theme()),
+                    ]);
                 }
             }
             Message::OpenLog(id) => return self.open_log(id),
@@ -3200,7 +3353,9 @@ impl App {
                     return Task::none();
                 };
                 log_view.loading = true;
-                self.status = locale.text(TextKey::LoadingLog).into();
+                self.status = self
+                    .program_log
+                    .info(locale.text(TextKey::LoadingLog).into());
                 return load_log_task(log_view.server_id.clone(), log_view.path.clone());
             }
             Message::LogLoaded { id, result } => {
@@ -3220,9 +3375,9 @@ impl App {
                             .perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
                         log_view.truncated = log.truncated;
                         log_view.existed = log.existed;
-                        self.status = locale.text(TextKey::Logs).into();
+                        self.status = self.program_log.info(locale.text(TextKey::Logs).into());
                     }
-                    Err(error) => self.status = error,
+                    Err(error) => self.status = self.program_log.error(error),
                 }
             }
             Message::CopyLog => {
@@ -3230,10 +3385,14 @@ impl App {
                     return Task::none();
                 };
                 if log_view.content.is_empty() {
-                    self.status = locale.text(TextKey::NoLogContent).into();
+                    self.status = self
+                        .program_log
+                        .info(locale.text(TextKey::NoLogContent).into());
                     return Task::none();
                 }
-                self.status = locale.text(TextKey::LogCopied).into();
+                self.status = self
+                    .program_log
+                    .info(locale.text(TextKey::LogCopied).into());
                 return clipboard::write(
                     log_view
                         .content
@@ -3255,20 +3414,26 @@ impl App {
             }
             Message::CancelEditor => {
                 if !self.editor_saving {
-                    self.sai_setup.reset();
-                    self.connection_draft = None;
+                    self.editor.sai.reset();
+                    self.editor.draft = None;
                     self.settings_draft = None;
-                    self.ssh_import_plan = None;
-                    self.ssh_import_actions.clear();
+                    self.editor.import_plan = None;
+                    self.editor.import_actions.clear();
+                    self.editor.notice = None;
+                    self.mount_after_save_server_id = None;
                     self.invalidate_mountpoint_preflight();
-                    self.screen = Screen::Connections;
-                    self.status = self.locale().text(TextKey::Ready).into();
+                    self.navigation.show(Screen::Connections);
+                    self.status = self
+                        .program_log
+                        .info(self.locale().text(TextKey::Ready).into());
                     self.sync_tray();
+                    return self.sync_native_window_themes();
                 }
             }
             Message::ConnectionSourceChanged(source) => {
-                self.sai_setup.reset();
-                if let Some(draft) = &mut self.connection_draft {
+                self.editor.sai.reset();
+                self.editor.notice = None;
+                if let Some(draft) = &mut self.editor.draft {
                     draft.source = source;
                     if matches!(
                         source,
@@ -3290,15 +3455,16 @@ impl App {
                         }
                         return self.load_ssh_config();
                     }
-                    self.ssh_import_plan = None;
-                    self.ssh_import_actions.clear();
+                    self.editor.import_plan = None;
+                    self.editor.import_actions.clear();
                 }
             }
             Message::BatchImportSourceChanged(source) => {
-                if let Some(draft) = &mut self.connection_draft {
+                self.editor.notice = None;
+                if let Some(draft) = &mut self.editor.draft {
                     draft.batch_import_source = source;
-                    self.ssh_import_plan = None;
-                    self.ssh_import_actions.clear();
+                    self.editor.import_plan = None;
+                    self.editor.import_actions.clear();
                     draft.ssh_config_path = if source == BatchImportSource::SshConfig {
                         default_ssh_config_path().display().to_string()
                     } else {
@@ -3310,20 +3476,84 @@ impl App {
                 }
             }
             Message::SaiSetup(message) => {
-                if self.screen == Screen::ConnectionEditor
-                    && let Some(draft) = &mut self.connection_draft
+                let can_configure = self
+                    .editor
+                    .draft
+                    .as_ref()
+                    .and_then(|draft| draft.editing_id.as_ref())
+                    .is_none_or(|id| self.can_modify(id));
+                if self.navigation.context() == Screen::ConnectionEditor
+                    && let Some(draft) = &mut self.editor.draft
                     && draft.source == ConnectionSource::SaiCluster
                 {
+                    if matches!(
+                        &message,
+                        sai_setup::Message::Start
+                            | sai_setup::Message::ChooseDirectories
+                            | sai_setup::Message::Restart
+                            | sai_setup::Message::Cancel
+                    ) {
+                        self.directory_link.forget();
+                    }
+                    let authorized = match &message {
+                        sai_setup::Message::Authorized(id, Ok(_)) => Some(*id),
+                        _ => None,
+                    };
+                    let previous = self.editor.sai.feedback(locale);
+                    let cancelled = matches!(message, sai_setup::Message::Cancel);
+                    let directory_only = self.editor.sai.directory_only();
                     let (task, configured) =
-                        self.sai_setup.update(message, &self.paths.data_dir, locale);
-                    if let Some(configured) = configured {
-                        configured.apply_to(draft);
+                        self.editor
+                            .sai
+                            .update(message, &self.paths.data_dir, locale, draft);
+                    if let Some(session) =
+                        authorized.and_then(|id| self.editor.sai.authorized_session(id))
+                    {
+                        self.directory_link.remember(session);
+                    }
+                    match configured {
+                        Some(sai_setup::Outcome::Configured(configured)) if can_configure => {
+                            configured.apply_to(draft)
+                        }
+                        Some(sai_setup::Outcome::Directories(selection)) => {
+                            if selection.apply_to(draft) {
+                                self.status = self.program_log.info(match locale {
+                                    Locale::English => "SAI: Selected directories added. Save the connection to keep them.".into(),
+                                    Locale::Chinese => "SAI：已添加所选目录，请保存连接。".into(),
+                                });
+                            } else {
+                                self.status = self.program_log.error(
+                                    match locale {
+                                        Locale::English => {
+                                            "The connection changed. Choose directories again."
+                                        }
+                                        Locale::Chinese => "连接信息已改变，请重新选择目录。",
+                                    }
+                                    .into(),
+                                );
+                            }
+                        }
+                        _ => {}
+                    }
+                    let feedback = self.editor.sai.feedback(locale);
+                    if feedback != previous
+                        && let Some((level, message)) = feedback
+                    {
+                        self.status = self.program_log.publish(level, message);
+                    } else if cancelled {
+                        self.status = self.program_log.info(match (locale, directory_only) {
+                            (Locale::English, true) => "SAI: Directory selection cancelled".into(),
+                            (Locale::Chinese, true) => "SAI：已取消目录选择".into(),
+                            (Locale::English, false) => "SAI: Account setup cancelled".into(),
+                            (Locale::Chinese, false) => "SAI：已取消账号配置".into(),
+                        });
                     }
                     return task.map(Message::SaiSetup);
                 }
             }
             Message::ConnectionFieldChanged(field, value) => {
-                if let Some(draft) = &mut self.connection_draft {
+                self.editor.notice = None;
+                if let Some(draft) = &mut self.editor.draft {
                     match field {
                         ConnectionField::Name => draft.name = value,
                         ConnectionField::HostAlias => draft.host_alias = value,
@@ -3335,15 +3565,15 @@ impl App {
                         ConnectionField::KeyFile => draft.key_file = value,
                         ConnectionField::SshConfigPath => {
                             draft.ssh_config_path = value;
-                            self.ssh_import_plan = None;
-                            self.ssh_import_actions.clear();
+                            self.editor.import_plan = None;
+                            self.editor.import_actions.clear();
                         }
                     }
                 }
             }
             Message::ConnectionTagsChanged(value) => {
-                self.connection_tags_input = value.clone();
-                if let Some(draft) = &mut self.connection_draft {
+                self.editor.tags_input = value.clone();
+                if let Some(draft) = &mut self.editor.draft {
                     draft.tags = parse_tag_input(&value);
                     draft.folder.clear();
                 }
@@ -3359,12 +3589,8 @@ impl App {
                 let mut tasks = Vec::new();
                 for id in ids {
                     if operation == MountOperation::Unmount
-                        && unmount_needs_confirmation(
-                            self.transfers.get(&id),
-                            self.transfer_errors.contains_key(&id),
-                            self.synced_polls.get(&id).copied().unwrap_or(0),
-                        )
-                        && self.mount_statuses.get(&id) == Some(&MountStatus::Mounted)
+                        && !self.mount_feedback.synced(&id)
+                        && self.mount_status(&id) == Some(MountStatus::Mounted)
                     {
                         unsafe_ids.push(id);
                     } else {
@@ -3377,14 +3603,14 @@ impl App {
                 return Task::batch(tasks);
             }
             Message::RemovePrimaryMapping => {
-                if let Some(draft) = &mut self.connection_draft
+                if let Some(draft) = &mut self.editor.draft
                     && !draft.mounts.is_empty()
                 {
                     draft.primary_mount = false;
                 }
             }
             Message::AddMountMapping => {
-                if let Some(draft) = &mut self.connection_draft
+                if let Some(draft) = &mut self.editor.draft
                     && draft.mounts.len() + usize::from(draft.primary_mount) < 64
                 {
                     draft
@@ -3393,36 +3619,18 @@ impl App {
                 }
             }
             Message::RemoveMountMapping(index) => {
-                if let Some(draft) = &mut self.connection_draft
+                if let Some(draft) = &mut self.editor.draft
                     && index < draft.mounts.len()
                     && (draft.primary_mount || draft.mounts.len() > 1)
                 {
                     draft.mounts.remove(index);
                 }
             }
-            Message::MappingRemoteBaseChanged(index, base) => {
-                if let Some(mapping) = self
-                    .connection_draft
-                    .as_mut()
-                    .and_then(|d| d.mounts.get_mut(index))
-                {
-                    let (_, suffix) = split_remote_path(&mapping.remote_path);
-                    mapping.remote_path = compose_remote_path(&base, &suffix);
-                }
-            }
-            Message::MappingRemoteSuffixChanged(index, suffix) => {
-                if let Some(mapping) = self
-                    .connection_draft
-                    .as_mut()
-                    .and_then(|d| d.mounts.get_mut(index))
-                {
-                    let (base, _) = split_remote_path(&mapping.remote_path);
-                    mapping.remote_path = compose_remote_path(&base, &suffix);
-                }
-            }
+            Message::RemotePathChanged(row, change) => self.editor.change_remote_path(row, change),
             Message::MappingLocalChanged(index, value) => {
                 if let Some(mapping) = self
-                    .connection_draft
+                    .editor
+                    .draft
                     .as_mut()
                     .and_then(|d| d.mounts.get_mut(index))
                 {
@@ -3431,7 +3639,8 @@ impl App {
             }
             Message::MappingLocalChoice(index, value) => {
                 if let Some(mapping) = self
-                    .connection_draft
+                    .editor
+                    .draft
                     .as_mut()
                     .and_then(|d| d.mounts.get_mut(index))
                 {
@@ -3440,7 +3649,8 @@ impl App {
             }
             Message::MappingBrowse(index) => {
                 let Some(id) = self
-                    .connection_draft
+                    .editor
+                    .draft
                     .as_ref()
                     .and_then(|d| d.mounts.get(index))
                     .map(|m| m.id.clone())
@@ -3460,7 +3670,8 @@ impl App {
             Message::MappingPicked(id, path) => {
                 if let Some(path) = path
                     && let Some(mapping) = self
-                        .connection_draft
+                        .editor
+                        .draft
                         .as_mut()
                         .and_then(|d| d.mounts.iter_mut().find(|m| m.id == id))
                 {
@@ -3469,28 +3680,15 @@ impl App {
                         .to_string();
                 }
             }
-            Message::RemoteBaseChanged(base) => {
-                if let Some(draft) = &mut self.connection_draft {
-                    let (_, suffix) = split_remote_path(&draft.remote_path);
-                    draft.remote_path = compose_remote_path(&base, &suffix);
-                }
-            }
-            Message::RemoteSuffixChanged(suffix) => {
-                if let Some(draft) = &mut self.connection_draft {
-                    let (base, _) = split_remote_path(&draft.remote_path);
-                    draft.remote_path = compose_remote_path(&base, &suffix);
-                }
-            }
             Message::MountpointChoiceChanged(choice) => {
-                if let Some(draft) = &mut self.connection_draft {
+                if let Some(draft) = &mut self.editor.draft {
                     if mountpoint_choice(&draft.mountpoint) == "custom"
                         && draft.mountpoint != CUSTOM_MOUNTPOINT_PENDING
                     {
-                        self.connection_custom_mountpoint =
-                            custom_mountpoint_value(&draft.mountpoint);
+                        self.editor.custom_mountpoint = custom_mountpoint_value(&draft.mountpoint);
                     }
                     draft.mountpoint =
-                        mountpoint_value_for_choice(&choice, &self.connection_custom_mountpoint);
+                        mountpoint_value_for_choice(&choice, &self.editor.custom_mountpoint);
                 }
                 if choice == "custom" {
                     return self.start_mountpoint_preflight();
@@ -3498,8 +3696,8 @@ impl App {
                 self.invalidate_mountpoint_preflight();
             }
             Message::CustomMountpointChanged(value) => {
-                self.connection_custom_mountpoint = value.clone();
-                if let Some(draft) = &mut self.connection_draft {
+                self.editor.custom_mountpoint = value.clone();
+                if let Some(draft) = &mut self.editor.draft {
                     draft.mountpoint = custom_mountpoint_draft_value(value);
                 }
                 return self.start_mountpoint_preflight();
@@ -3522,20 +3720,21 @@ impl App {
             }
             Message::MountpointPicked(Some(parent)) => {
                 let name = self
-                    .connection_draft
+                    .editor
+                    .draft
                     .as_ref()
                     .map(|draft| draft.name.as_str())
                     .unwrap_or("mount");
                 let path = suggested_mountpoint(&parent, name).display().to_string();
-                self.connection_custom_mountpoint = path.clone();
-                if let Some(draft) = &mut self.connection_draft {
+                self.editor.custom_mountpoint = path.clone();
+                if let Some(draft) = &mut self.editor.draft {
                     draft.mountpoint = path;
                 }
                 return self.start_mountpoint_preflight();
             }
             Message::MountpointPicked(None) => {}
             Message::MountpointPreflightReady(generation) => {
-                self.mountpoint_preflight_queue.mark_ready(generation);
+                self.editor.preflight_queue.mark_ready(generation);
                 return self.run_ready_mountpoint_preflight();
             }
             Message::MountpointPreflightFinished {
@@ -3543,54 +3742,57 @@ impl App {
                 value,
                 result,
             } => {
-                self.mountpoint_preflight_queue.finish(generation);
-                let current = self.connection_draft.as_ref().map(|draft| {
+                self.editor.preflight_queue.finish(generation);
+                let current = self.editor.draft.as_ref().map(|draft| {
                     if draft.mountpoint == CUSTOM_MOUNTPOINT_PENDING {
-                        self.connection_custom_mountpoint.trim()
+                        self.editor.custom_mountpoint.trim()
                     } else {
                         draft.mountpoint.trim()
                     }
                 });
                 if mountpoint_preflight_result_is_current(
                     generation,
-                    self.mountpoint_preflight_queue.generation,
+                    self.editor.preflight_queue.generation,
                     &value,
                     current,
                 ) {
-                    self.mountpoint_preflight = match result {
+                    self.editor.preflight = match result {
                         Ok(()) => MountpointPreflight::Valid(value),
-                        Err(error) => MountpointPreflight::Invalid { value, error },
+                        Err(error) => {
+                            self.program_log.error(error.clone());
+                            MountpointPreflight::Invalid { value, error }
+                        }
                     };
                 }
                 return self.run_ready_mountpoint_preflight();
             }
             Message::ConnectionAuthChanged(auth) => {
-                if let Some(draft) = &mut self.connection_draft {
+                if let Some(draft) = &mut self.editor.draft {
                     draft.auth = auth;
                 }
             }
             Message::ConnectionMethodChanged(method) => {
-                if let Some(draft) = &mut self.connection_draft {
+                if let Some(draft) = &mut self.editor.draft {
                     draft.set_connection_method(method);
                 }
             }
             Message::PasswordChanged(value) => {
-                if let Some(draft) = &mut self.connection_draft {
+                if let Some(draft) = &mut self.editor.draft {
                     draft.password = value.0;
                 }
             }
             Message::KeyPassphraseChanged(value) => {
-                if let Some(draft) = &mut self.connection_draft {
+                if let Some(draft) = &mut self.editor.draft {
                     draft.key_passphrase = value.0;
                 }
             }
             Message::ClearSecret(kind) => {
-                if let Some(draft) = &mut self.connection_draft {
+                if let Some(draft) = &mut self.editor.draft {
                     draft.clear_preserved_secret(kind);
                 }
             }
             Message::ManagedSshChanged(value) => {
-                if let Some(draft) = &mut self.connection_draft {
+                if let Some(draft) = &mut self.editor.draft {
                     draft.ssh_config_managed = value;
                     if !value {
                         draft.copy_key_to_ssh_dir = false;
@@ -3598,12 +3800,12 @@ impl App {
                 }
             }
             Message::CopyKeyChanged(value) => {
-                if let Some(draft) = &mut self.connection_draft {
+                if let Some(draft) = &mut self.editor.draft {
                     draft.copy_key_to_ssh_dir = value;
                 }
             }
             Message::ConnectionStartupChanged(value) => {
-                if let Some(draft) = &mut self.connection_draft
+                if let Some(draft) = &mut self.editor.draft
                     && draft.connection_method != ConnectionMethod::Interactive
                 {
                     draft.auto_mount_at_login = value;
@@ -3624,10 +3826,11 @@ impl App {
                 );
             }
             Message::SshConfigPicked(Some(path)) => {
-                if let Some(draft) = &mut self.connection_draft {
+                self.editor.notice = None;
+                if let Some(draft) = &mut self.editor.draft {
                     draft.ssh_config_path = path.display().to_string();
-                    self.ssh_import_plan = None;
-                    self.ssh_import_actions.clear();
+                    self.editor.import_plan = None;
+                    self.editor.import_actions.clear();
                     return self.load_ssh_config();
                 }
             }
@@ -3649,10 +3852,11 @@ impl App {
                 );
             }
             Message::BatchImportPicked(Some(path)) => {
-                if let Some(draft) = &mut self.connection_draft {
+                self.editor.notice = None;
+                if let Some(draft) = &mut self.editor.draft {
                     draft.ssh_config_path = path.display().to_string();
-                    self.ssh_import_plan = None;
-                    self.ssh_import_actions.clear();
+                    self.editor.import_plan = None;
+                    self.editor.import_actions.clear();
                     return self.load_ssh_config();
                 }
             }
@@ -3671,7 +3875,7 @@ impl App {
                 );
             }
             Message::PrivateKeyPicked(Some(path)) => {
-                if let Some(draft) = &mut self.connection_draft {
+                if let Some(draft) = &mut self.editor.draft {
                     draft.key_file = path.display().to_string();
                 }
             }
@@ -3681,11 +3885,11 @@ impl App {
                 config_path,
                 result,
             } => {
-                self.ssh_import_loading = false;
+                self.editor.import_loading = false;
                 if self.editor_saving {
                     return Task::none();
                 }
-                let request_is_current = self.connection_draft.as_ref().is_some_and(|draft| {
+                let request_is_current = self.editor.draft.as_ref().is_some_and(|draft| {
                     matches!(
                         draft.source,
                         ConnectionSource::SshConfig | ConnectionSource::SshConfigBatch
@@ -3701,18 +3905,20 @@ impl App {
                 }
                 match result {
                     Ok(plan) => {
-                        self.ssh_import_actions = plan
+                        self.editor.import_actions = plan
                             .items
                             .iter()
                             .map(|item| item.default_action())
                             .collect();
                         if self
-                            .connection_draft
+                            .editor
+                            .draft
                             .as_ref()
                             .is_some_and(|draft| draft.source == ConnectionSource::SshConfig)
                         {
                             let selected = self
-                                .connection_draft
+                                .editor
+                                .draft
                                 .as_ref()
                                 .map(|draft| draft.host_alias.as_str())
                                 .unwrap_or_default();
@@ -3723,9 +3929,7 @@ impl App {
                                 .find(|server| server.host_alias == selected)
                                 .or_else(|| plan.items.iter().find_map(|item| item.server.as_ref()))
                                 .cloned();
-                            if let (Some(draft), Some(server)) =
-                                (&mut self.connection_draft, server)
-                            {
+                            if let (Some(draft), Some(server)) = (&mut self.editor.draft, server) {
                                 draft.apply_imported_server(&server);
                             }
                         }
@@ -3734,19 +3938,32 @@ impl App {
                             .iter()
                             .filter(|item| item.status != ImportStatus::Invalid)
                             .count();
-                        self.status = locale.loaded_ssh_hosts(valid);
-                        self.ssh_import_plan = Some(plan);
+                        self.editor.notice = if plan.items.is_empty() {
+                            Some(match locale {
+                                Locale::English => {
+                                    "No importable SSH hosts found in this file.".into()
+                                }
+                                Locale::Chinese => "该文件中未找到可导入的 SSH 主机。".into(),
+                            })
+                        } else {
+                            None
+                        };
+                        self.status = self.program_log.info(locale.loaded_ssh_hosts(valid));
+                        self.editor.import_plan = Some(plan);
                     }
                     Err(error) => {
-                        self.ssh_import_plan = None;
-                        self.ssh_import_actions.clear();
-                        self.status = error;
+                        self.editor.import_plan = None;
+                        self.editor.import_actions.clear();
+                        self.editor.notice = Some(error.clone());
+                        self.status = self.program_log.error(error);
                     }
                 }
             }
             Message::SshHostSelected(host_alias) => {
+                self.editor.notice = None;
                 let server = self
-                    .ssh_import_plan
+                    .editor
+                    .import_plan
                     .as_ref()
                     .and_then(|plan| {
                         plan.items.iter().find_map(|item| {
@@ -3756,40 +3973,66 @@ impl App {
                         })
                     })
                     .cloned();
-                if let (Some(draft), Some(server)) = (&mut self.connection_draft, server) {
+                if let (Some(draft), Some(server)) = (&mut self.editor.draft, server) {
                     draft.apply_imported_server(&server);
                 }
             }
             Message::SshImportActionChanged(index, action) => {
-                if let Some(selected) = self.ssh_import_actions.get_mut(index) {
+                self.editor.notice = None;
+                if let Some(selected) = self.editor.import_actions.get_mut(index) {
                     *selected = action;
                 }
             }
-            Message::SaveConnection => return self.save_connection(),
+            Message::SaveConnection => return self.save_connection(false),
+            Message::SaveAndMountConnection => return self.save_connection(true),
             Message::ConnectionSaved(result) => {
                 self.editor_saving = false;
+                let mount_server_id = self.mount_after_save_server_id.take();
                 match result {
                     Ok(outcome) => {
                         let terminal_task = self.reconcile_interactive_sessions(&outcome.servers);
                         self.servers = outcome.servers;
-                        self.mount_targets = self
-                            .servers
-                            .iter()
-                            .flat_map(ServerConfig::mount_targets)
-                            .collect();
-                        self.connection_draft = None;
+                        self.refresh_mount_targets();
+                        self.editor.draft = None;
+                        self.editor.notice = None;
                         self.invalidate_mountpoint_preflight();
-                        self.screen = Screen::Connections;
-                        self.status = outcome
-                            .warning
-                            .unwrap_or_else(|| locale.text(TextKey::ConnectionSaved).into());
-                        return Task::batch([
+                        self.navigation.show(Screen::Connections);
+                        self.status = self.program_log.publish(
+                            if outcome.warning.is_some() {
+                                LogLevel::Warning
+                            } else {
+                                LogLevel::Info
+                            },
+                            outcome
+                                .warning
+                                .unwrap_or_else(|| locale.text(TextKey::ConnectionSaved).into()),
+                        );
+                        let mut tasks = vec![
                             terminal_task,
-                            self.status_task(StatusPublishPolicy::Silent),
+                            self.status_task(StatusPublishPolicy::Silent, None),
                             self.reconcile_startup_task(),
-                        ]);
+                        ];
+                        if let Some(server_id) = mount_server_id
+                            && let Some(server) = self.servers.iter().find(|s| s.id == server_id)
+                        {
+                            let target_ids: Vec<String> = server
+                                .mount_targets()
+                                .into_iter()
+                                .map(|target| target.id)
+                                .filter(|id| self.mount_status(id) != Some(MountStatus::Mounted))
+                                .collect();
+                            for target_id in target_ids {
+                                tasks.push(
+                                    self.start_mount_operation(target_id, MountOperation::Mount),
+                                );
+                            }
+                        }
+                        return Task::batch(tasks);
                     }
-                    Err(error) => self.status = error,
+                    Err(error) => {
+                        self.editor.notice = Some(error.clone());
+                        self.status = self.program_log.error(error);
+                    }
                 }
             }
 
@@ -3906,7 +4149,7 @@ impl App {
                             }
                         }
                         Err(error) => {
-                            self.status = error;
+                            self.status = self.program_log.error(error);
                             self.custom_setting = Some(custom);
                         }
                     }
@@ -3963,12 +4206,12 @@ impl App {
                 self.update_checking = false;
                 match result {
                     Ok(info) if info.is_newer => {
-                        self.status = match locale {
+                        self.status = self.program_log.info(match locale {
                             Locale::English => {
                                 format!("Update {} is available", info.latest_version)
                             }
                             Locale::Chinese => format!("发现新版本 {}", info.latest_version),
-                        };
+                        });
                         self.update_info = Some(info);
                         self.update_error = None;
                     }
@@ -3976,19 +4219,19 @@ impl App {
                         self.update_info = None;
                         self.update_error = None;
                         if manual {
-                            self.status = match locale {
+                            self.status = self.program_log.info(match locale {
                                 Locale::English => {
                                     format!("SSH MountMate {} is up to date", info.current_version)
                                 }
                                 Locale::Chinese => {
                                     format!("SSH MountMate {} 已是最新版本", info.current_version)
                                 }
-                            };
+                            });
                         }
                     }
                     Err(error) => {
                         if manual {
-                            self.status = error.clone();
+                            self.status = self.program_log.error(error.clone());
                             self.update_error = Some(error);
                         } else {
                             diagnostic_trace(&format!("automatic update check failed: {error}"));
@@ -4014,7 +4257,7 @@ impl App {
                     }
                     Err(error) => {
                         self.update_error = Some(error.clone());
-                        self.status = error;
+                        self.status = self.program_log.error(error);
                     }
                 }
             }
@@ -4025,10 +4268,10 @@ impl App {
                 if let Some(prepared) = self.prepared_update.take() {
                     prepared.cancel();
                 }
-                self.status = match locale {
+                self.status = self.program_log.info(match locale {
                     Locale::English => "Update installation was postponed".into(),
                     Locale::Chinese => "已暂缓安装更新".into(),
-                };
+                });
             }
             Message::CheckDependencies => {
                 if !self.dependency_checking {
@@ -4041,24 +4284,33 @@ impl App {
                 match result {
                     Ok(status) => {
                         let missing = status.missing();
-                        self.status = if missing.is_empty() {
-                            match locale {
-                                Locale::English => "All mount dependencies are available".into(),
-                                Locale::Chinese => "挂载依赖均已就绪".into(),
-                            }
-                        } else {
-                            match locale {
-                                Locale::English => {
-                                    format!("Missing dependencies: {}", missing.join(", "))
+                        self.status = self.program_log.publish(
+                            if missing.is_empty() {
+                                LogLevel::Info
+                            } else {
+                                LogLevel::Warning
+                            },
+                            if missing.is_empty() {
+                                match locale {
+                                    Locale::English => {
+                                        "All mount dependencies are available".into()
+                                    }
+                                    Locale::Chinese => "挂载依赖均已就绪".into(),
                                 }
-                                Locale::Chinese => {
-                                    format!("缺少依赖：{}", missing.join("、"))
+                            } else {
+                                match locale {
+                                    Locale::English => {
+                                        format!("Missing dependencies: {}", missing.join(", "))
+                                    }
+                                    Locale::Chinese => {
+                                        format!("缺少依赖：{}", missing.join("、"))
+                                    }
                                 }
-                            }
-                        };
+                            },
+                        );
                         self.dependency_status = Some(status);
                     }
-                    Err(error) => self.status = error,
+                    Err(error) => self.status = self.program_log.error(error),
                 }
             }
             #[cfg(windows)]
@@ -4075,13 +4327,16 @@ impl App {
                 if let Some(draft) = &mut self.settings_draft {
                     draft.language = language;
                 }
-                self.status = self.locale().text(TextKey::Settings).into();
+                self.status = self
+                    .program_log
+                    .info(self.locale().text(TextKey::Settings).into());
                 self.sync_tray();
             }
             Message::AppearanceModeChanged(mode) => {
                 if let Some(draft) = &mut self.settings_draft {
                     draft.appearance_mode = mode;
                 }
+                return self.sync_native_window_themes();
             }
             Message::AccentColorChanged(accent) => {
                 if let Some(draft) = &mut self.settings_draft {
@@ -4118,11 +4373,18 @@ impl App {
             Message::RegisterFileManagerMenu => return self.file_manager_menu_task(true),
             Message::UnregisterFileManagerMenu => return self.file_manager_menu_task(false),
             Message::FileManagerMenuFinished(result) => {
-                self.status = match result {
-                    Ok(true) => locale.text(TextKey::FileManagerMenuRegistered).into(),
-                    Ok(false) => locale.text(TextKey::FileManagerMenuRemoved).into(),
-                    Err(error) => error,
-                };
+                self.status = self.program_log.publish(
+                    if result.is_err() {
+                        LogLevel::Error
+                    } else {
+                        LogLevel::Info
+                    },
+                    match result {
+                        Ok(true) => locale.text(TextKey::FileManagerMenuRegistered).into(),
+                        Ok(false) => locale.text(TextKey::FileManagerMenuRemoved).into(),
+                        Err(error) => error,
+                    },
+                );
             }
             Message::SaveSettings => return self.save_settings(),
             Message::ExportConnections => {
@@ -4169,35 +4431,43 @@ impl App {
             }
             Message::ConnectionsExported(result) => {
                 self.export_pending = false;
-                self.status = match result {
-                    Ok(true) => match locale {
-                        Locale::English => {
-                            "Connections exported without passwords or private key contents."
+                self.status = self.program_log.publish(
+                    if result.is_err() {
+                        LogLevel::Error
+                    } else {
+                        LogLevel::Info
+                    },
+                    match result {
+                        Ok(true) => match locale {
+                            Locale::English => {
+                                "Connections exported without passwords or private key contents."
+                            }
+                            Locale::Chinese => "连接配置已导出，不包含密码和私钥内容。",
                         }
-                        Locale::Chinese => "连接配置已导出，不包含密码和私钥内容。",
-                    }
-                    .into(),
-                    Ok(false) => match locale {
-                        Locale::English => "Export cancelled",
-                        Locale::Chinese => "已取消导出",
-                    }
-                    .into(),
-                    Err(error) => error,
-                };
+                        .into(),
+                        Ok(false) => match locale {
+                            Locale::English => "Export cancelled",
+                            Locale::Chinese => "已取消导出",
+                        }
+                        .into(),
+                        Err(error) => error,
+                    },
+                );
             }
             Message::ImportConnections => {
                 if self.editor_saving || self.connection_list_saving {
                     return Task::none();
                 }
                 let mut draft = ConnectionDraft::default();
-                self.sai_setup.reset();
+                self.editor.sai.reset();
                 draft.source = ConnectionSource::SshConfigBatch;
                 draft.batch_import_source = BatchImportSource::SshMountMateConfig;
-                self.connection_draft = Some(draft);
-                self.ssh_import_plan = None;
-                self.ssh_import_actions.clear();
+                self.editor.draft = Some(draft);
+                self.editor.import_plan = None;
+                self.editor.import_actions.clear();
+                self.editor.notice = None;
                 self.invalidate_mountpoint_preflight();
-                self.screen = Screen::ConnectionEditor;
+                self.navigation.show(Screen::ConnectionEditor);
             }
             Message::SettingsSaved(result) => {
                 self.editor_saving = false;
@@ -4205,39 +4475,43 @@ impl App {
                     Ok(outcome) => {
                         self.settings = outcome.settings;
                         self.servers = outcome.servers;
-                        self.mount_targets = self
-                            .servers
-                            .iter()
-                            .flat_map(ServerConfig::mount_targets)
-                            .collect();
+                        self.refresh_mount_targets();
                         self.settings_draft = None;
-                        self.screen = Screen::Connections;
-                        self.status = outcome
-                            .warning
-                            .unwrap_or_else(|| locale.text(TextKey::SettingsSaved).into());
+                        self.navigation.show(Screen::Connections);
+                        self.status = self.program_log.publish(
+                            if outcome.warning.is_some() {
+                                LogLevel::Warning
+                            } else {
+                                LogLevel::Info
+                            },
+                            outcome
+                                .warning
+                                .unwrap_or_else(|| locale.text(TextKey::SettingsSaved).into()),
+                        );
+                        return self.sync_native_window_themes();
                     }
-                    Err(error) => self.status = error,
+                    Err(error) => self.status = self.program_log.error(error),
                 }
             }
             Message::StartupReconciled(result) => {
                 if let Err(error) = result {
                     diagnostic_trace(&format!("login startup reconciliation failed: {error}"));
-                    self.status = match locale {
+                    self.status = self.program_log.error(match locale {
                         Locale::English => format!(
                             "Login startup integration failed and will be retried next launch: {error}"
                         ),
                         Locale::Chinese => {
                             format!("登录自启集成失败，将在下次启动时重试：{error}")
                         }
-                    };
+                    });
                 }
             }
             Message::WinFspInstallDecision(result) => {
                 if result {
-                    self.status = match locale {
+                    self.status = self.program_log.info(match locale {
                         Locale::English => "Installing the Windows mounting component. Please allow the Windows administrator prompt...".into(),
                         Locale::Chinese => "正在安装 Windows 挂载组件，请在系统管理员授权提示中选择允许…".into(),
-                    };
+                    });
                     let paths = self.paths.clone();
                     return Task::perform(
                         async move {
@@ -4250,88 +4524,86 @@ impl App {
                 }
                 self.win_fsp_install_pending = false;
                 self.win_fsp_pending_mounts.clear();
-                self.status = match locale {
+                self.status = self.program_log.info(match locale {
                     Locale::English => "Mounting component installation postponed. You can install it the next time you mount.".into(),
                     Locale::Chinese => "已暂缓安装挂载组件，下次点击挂载时可继续安装。".into(),
-                };
+                });
             }
             Message::WinFspInstallFinished(result) => {
                 self.win_fsp_install_pending = false;
                 let pending_mounts = std::mem::take(&mut self.win_fsp_pending_mounts);
                 match result {
                     Ok(WinFspInstallOutcome::Installed) => {
-                        self.status = match locale {
+                        self.status = self.program_log.info(match locale {
                             Locale::English => {
                                 "Mounting component installed. Ready to mount.".into()
                             }
                             Locale::Chinese => "挂载组件安装完成，可以开始挂载。".into(),
-                        };
+                        });
                         self.dependency_checking = true;
                         let mut tasks = vec![self.dependency_check_task()];
                         tasks.extend(
-                            pending_mounts.into_iter().map(|id| {
-                                self.start_mount_operation(id, Some(MountOperation::Mount))
-                            }),
+                            pending_mounts
+                                .into_iter()
+                                .map(|id| self.start_mount_operation(id, MountOperation::Mount)),
                         );
                         return Task::batch(tasks);
                     }
                     Ok(WinFspInstallOutcome::Cancelled) => {
-                        self.status = match locale {
+                        self.status = self.program_log.info(match locale {
                             Locale::English => {
                                 "Installation cancelled. You can try again the next time you mount."
                                     .into()
                             }
                             Locale::Chinese => "已取消安装，下次点击挂载时可重试。".into(),
-                        };
+                        });
                     }
                     Ok(WinFspInstallOutcome::RestartRequired) => {
-                        self.status = match locale {
+                        self.status = self.program_log.info(match locale {
                             Locale::English => {
                                 "Mounting component installed. Restart Windows, then mount again."
                                     .into()
                             }
                             Locale::Chinese => "挂载组件安装完成。请重启 Windows 后再挂载。".into(),
-                        };
+                        });
                     }
                     Err(error) => {
-                        self.status = match locale {
+                        self.status = self.program_log.error(match locale {
                             Locale::English => format!(
                                 "WinFsp installation did not finish: {error}. Install from {WINFSP_INSTALL_URL}, then retry mounting."
                             ),
                             Locale::Chinese => format!(
                                 "WinFsp 安装未完成：{error}。请从 {WINFSP_INSTALL_URL} 安装后重试挂载。"
                             ),
-                        };
+                        });
                     }
                 }
             }
-            Message::Mount(id) => return self.start_mount_operation(id, None),
             Message::CancelPendingUnmount(id) => {
                 self.pending_unmount_after_sync.remove(&id);
-                self.status = match locale {
+                self.status = self.program_log.info(match locale {
                     Locale::English => "Automatic unmount cancelled".into(),
                     Locale::Chinese => "已取消同步后自动卸载".into(),
-                };
+                });
             }
-            Message::UnmountWaitDecision { ids, result } => match result {
-                rfd::MessageDialogResult::Yes => {
+            Message::UnmountWaitDecision { ids, choice } => match choice {
+                UnmountChoice::Wait => {
                     self.pending_unmount_after_sync.extend(ids);
-                    self.status = match locale {
+                    self.status = self.program_log.info(match locale {
                         Locale::English => "Waiting for uploads to finish before unmounting".into(),
                         Locale::Chinese => "正在等待上传完成后自动取消挂载".into(),
-                    };
+                    });
                     return self.transfer_task();
                 }
-                rfd::MessageDialogResult::No => return self.confirm_immediate_unmount(ids),
-                _ => {}
+                UnmountChoice::Now => return self.confirm_immediate_unmount(ids),
+                UnmountChoice::Cancel => {}
             },
             Message::UnmountNowDecision { ids, result } => {
                 if result == rfd::MessageDialogResult::Yes {
                     self.confirmed_unmounts.extend(ids.iter().cloned());
                     return Task::batch(
-                        ids.into_iter().map(|id| {
-                            self.start_mount_operation(id, Some(MountOperation::Unmount))
-                        }),
+                        ids.into_iter()
+                            .map(|id| self.start_mount_operation(id, MountOperation::Unmount)),
                     );
                 }
             }
@@ -4355,36 +4627,44 @@ impl App {
                 result,
             } => {
                 self.invalidate_status_publications();
+                self.status_reads.remove(&id);
                 self.busy.remove(&id);
                 let mut tasks = Vec::new();
                 match result {
                     Ok(Some(message)) => {
                         self.operation_errors.remove(&id);
-                        self.mount_statuses.insert(
+                        self.mount_observations.insert(
                             id.clone(),
-                            match operation {
-                                MountOperation::Mount => MountStatus::Mounted,
-                                MountOperation::Unmount => MountStatus::Unmounted,
-                            },
+                            Ok((
+                                match operation {
+                                    MountOperation::Mount => MountStatus::Mounted,
+                                    MountOperation::Unmount => MountStatus::Unmounted,
+                                },
+                                None,
+                            )),
                         );
-                        self.status = message;
+                        self.status = self.program_log.info(message);
                         if matches!(operation, MountOperation::Unmount) {
-                            self.pending_unmount_after_sync.remove(&id);
-                            self.confirmed_unmounts.remove(&id);
-                            tasks.push(self.close_popups_for_server(&id));
+                            tasks.push(self.clear_mount_feedback(&id));
                         } else {
+                            tasks.push(
+                                self.status_task(
+                                    StatusPublishPolicy::Silent,
+                                    Some(vec![id.clone()]),
+                                ),
+                            );
                             tasks.push(self.capacity_task());
                             tasks.push(self.transfer_task());
                         }
                     }
                     Ok(None) => {
                         self.operation_errors.remove(&id);
-                        self.mount_statuses
-                            .insert(id.clone(), MountStatus::Unmounted);
-                        self.status = match locale {
+                        self.mount_observations
+                            .insert(id.clone(), Ok((MountStatus::Unmounted, None)));
+                        self.status = self.program_log.info(match locale {
                             Locale::English => "Mount cancelled".into(),
                             Locale::Chinese => "已取消挂载".into(),
-                        };
+                        });
                     }
                     Err(error) => {
                         self.operation_errors.insert(
@@ -4394,9 +4674,12 @@ impl App {
                                 cause: error.clone(),
                             },
                         );
-                        self.status = connection_error::diagnose(&error)
-                            .map_or(error, |failure| failure.summary(locale));
-                        tasks.push(self.status_task(StatusPublishPolicy::Silent));
+                        self.status = self
+                            .program_log
+                            .error(connection_error::summary(&error, locale).unwrap_or(error));
+                        tasks.push(
+                            self.status_task(StatusPublishPolicy::Silent, Some(vec![id.clone()])),
+                        );
                     }
                 }
                 if let Some(command) = self.take_pending_command(&id) {
@@ -4409,44 +4692,93 @@ impl App {
                 return Task::batch(tasks);
             }
             Message::RetryOperation(id, operation) => {
-                return self.start_mount_operation(id, Some(operation));
+                return self.start_mount_operation(id, operation);
             }
             Message::DismissOperationError(id) => {
                 self.operation_errors.remove(&id);
             }
-            Message::OpenOperationLog(id) => return self.open_log(id),
+            Message::OpenOperationLog(id) => {
+                self.ui.close_overlays();
+                return self.open_log(id);
+            }
             Message::Open(id) => return self.open_mountpoint(id),
-            Message::OpenFinished(result) => match result {
-                Ok(()) => self.status = locale.text(TextKey::OpenedMountpoint).into(),
-                Err(error) => self.status = error,
-            },
+            Message::OpenFinished {
+                id,
+                request,
+                observation,
+                result,
+            } => {
+                let was_unavailable = self.mount_status_unavailable(&id);
+                let Some(observation) = accept_mount_observation(
+                    &id,
+                    request,
+                    observation,
+                    &self.busy,
+                    &mut self.status_reads,
+                    &mut self.mount_observations,
+                ) else {
+                    return Task::none();
+                };
+                match result {
+                    Ok(()) => {
+                        self.status = self
+                            .program_log
+                            .info(locale.text(TextKey::OpenedMountpoint).into())
+                    }
+                    Err(error) => self.status = self.program_log.error(error),
+                }
+                return match observation {
+                    Ok(MountStatus::Unmounted | MountStatus::Stale) => {
+                        self.clear_mount_feedback(&id)
+                    }
+                    Ok(MountStatus::Mounted) if was_unavailable => self.transfer_task(),
+                    Err(_) => self.invalidate_unreadable_mount_feedback(&id),
+                    _ => Task::none(),
+                };
+            }
             Message::Edit(id) => {
                 if self.connection_list_saving || self.editor_saving {
                     return Task::none();
                 }
+                self.ui.close_overlays();
+                self.ui.editor_advanced_open = false;
                 let can_modify = self.can_modify(&id);
-                self.sai_setup.reset();
+                self.editor.sai.reset();
+                self.editor.notice = None;
                 if let Some(server) = self.servers.iter().find(|server| server.id == id) {
-                    self.connection_draft = Some(ConnectionDraft::from_server(server));
-                    self.windows_drive_letters = available_windows_drive_letters();
-                    self.connection_tags_input = server.tags.join(", ");
-                    if let Some(draft) = &mut self.connection_draft {
+                    self.editor.draft = Some(ConnectionDraft::from_server(server));
+                    self.editor.tags_input = server.tags.join(", ");
+                    if let Some(draft) = &mut self.editor.draft {
                         draft.auto_mount_at_login |= self.settings.startup_all;
                     }
-                    self.connection_custom_mountpoint = custom_mountpoint_value(&server.mountpoint);
-                    if let Some(draft) = &mut self.connection_draft
+                    self.editor.custom_mountpoint = custom_mountpoint_value(&server.mountpoint);
+                    if let Some(draft) = &mut self.editor.draft
                         && draft.ssh_config_path.trim().is_empty()
                     {
                         draft.ssh_config_path = default_ssh_config_path().display().to_string();
                     }
-                    self.ssh_import_plan = None;
-                    self.ssh_import_actions.clear();
-                    self.screen = Screen::ConnectionEditor;
-                    self.status = if can_modify {
-                        locale.editing(server.display_name())
-                    } else {
-                        connection_settings_locked_help(locale).into()
-                    };
+                    self.editor.import_plan = None;
+                    self.editor.import_actions.clear();
+                    self.navigation.show(Screen::ConnectionEditor);
+                    self.status = self.program_log.publish(
+                        if can_modify {
+                            LogLevel::Info
+                        } else {
+                            LogLevel::Warning
+                        },
+                        if can_modify {
+                            locale.editing(server.display_name())
+                        } else {
+                            connection_settings_locked_help(locale).into()
+                        },
+                    );
+                    match available_windows_drive_letters() {
+                        Ok(drives) => self.editor.drives = drives,
+                        Err(error) => {
+                            self.editor.drives.clear();
+                            self.status = self.program_log.error(error.to_string());
+                        }
+                    }
                     if self.mapping_can_modify(&id)
                         && mountpoint_choice(&server.mountpoint) == "custom"
                     {
@@ -4456,6 +4788,7 @@ impl App {
                 }
             }
             Message::Remove(id) => {
+                self.ui.close_overlays();
                 if self.can_modify(&id) {
                     self.pending_delete = Some(id);
                 }
@@ -4466,7 +4799,9 @@ impl App {
                     return Task::none();
                 };
                 if !self.can_modify(&id) {
-                    self.status = locale.text(TextKey::UnmountBeforeRemove).into();
+                    self.status = self
+                        .program_log
+                        .warning(locale.text(TextKey::UnmountBeforeRemove).into());
                     return Task::none();
                 }
                 if !self.busy.insert(id.clone()) {
@@ -4476,7 +4811,9 @@ impl App {
                 let paths = self.paths.clone();
                 let server = self.servers.iter().find(|server| server.id == id).cloned();
                 let result_id = id.clone();
-                self.status = locale.removing(&operation_display_name(server.as_ref(), &id));
+                self.status = self
+                    .program_log
+                    .info(locale.removing(&operation_display_name(server.as_ref(), &id)));
                 return Task::perform(
                     async move {
                         tokio::task::spawn_blocking(move || {
@@ -4538,20 +4875,23 @@ impl App {
                     Ok(outcome) => {
                         let terminal_task = self.reconcile_interactive_sessions(&outcome.servers);
                         self.servers = outcome.servers;
-                        self.mount_targets = self
-                            .servers
-                            .iter()
-                            .flat_map(ServerConfig::mount_targets)
-                            .collect();
+                        self.refresh_mount_targets();
                         self.selected_connections.retain(|selected| {
                             self.servers.iter().any(|server| server.id == *selected)
                         });
-                        self.status = outcome
-                            .warning
-                            .unwrap_or_else(|| locale.text(TextKey::ConnectionRemoved).into());
+                        self.status = self.program_log.publish(
+                            if outcome.warning.is_some() {
+                                LogLevel::Warning
+                            } else {
+                                LogLevel::Info
+                            },
+                            outcome
+                                .warning
+                                .unwrap_or_else(|| locale.text(TextKey::ConnectionRemoved).into()),
+                        );
                         return Task::batch([terminal_task, self.reconcile_startup_task()]);
                     }
-                    Err(error) => self.status = error,
+                    Err(error) => self.status = self.program_log.error(error),
                 }
             }
         }
@@ -4579,8 +4919,13 @@ impl App {
             Err(error) => {
                 diagnostic_trace(&format!("tray unavailable: {error}"));
                 let message = error.to_string();
+                let changed = self.tray_error.as_deref() != Some(message.as_str());
                 self.tray_error = Some(message.clone());
-                self.status = self.locale().tray_unavailable(&message);
+                if changed {
+                    self.status = self
+                        .program_log
+                        .warning(self.locale().tray_unavailable(&message));
+                }
                 match error {
                     TrayError::Transient(_) => {
                         self.tray_retry_at = Some(Instant::now() + self.tray_retry_delay);
@@ -4601,14 +4946,14 @@ impl App {
         let can_mount = self.mount_targets.iter().any(|server| {
             !self.busy.contains(&server.id)
                 && !matches!(
-                    self.mount_statuses.get(&server.id),
+                    self.mount_status(&server.id),
                     Some(MountStatus::Mounted | MountStatus::Starting)
                 )
         });
         let can_unmount = self.mount_targets.iter().any(|server| {
             !self.busy.contains(&server.id)
                 && matches!(
-                    self.mount_statuses.get(&server.id),
+                    self.mount_status(&server.id),
                     Some(MountStatus::Mounted | MountStatus::Starting | MountStatus::Stale)
                 )
         });
@@ -4617,13 +4962,24 @@ impl App {
         }
     }
 
+    fn open_transfer_center(&mut self) -> Task<Message> {
+        self.navigation.open_transfers();
+        self.status = self
+            .program_log
+            .info(self.locale().text(TextKey::TransferCenter).into());
+        diagnostic_trace(&format!(
+            "transfer center shown with {} popup(s)",
+            usize::from(self.transfer_popup.is_some())
+        ));
+        self.transfer_task()
+    }
+
     fn handle_tray_action(&mut self, action: TrayAction) -> Task<Message> {
         match action {
             TrayAction::ShowMain => self.show_main_window(),
             TrayAction::ShowTransfers => {
-                self.screen = Screen::TransferCenter;
-                self.status = self.locale().text(TextKey::TransferCenter).into();
-                Task::batch([self.show_main_window(), self.transfer_task()])
+                let transfers = self.open_transfer_center();
+                Task::batch([self.show_main_window(), transfers])
             }
             TrayAction::MountAll => self.handle_app_command(AppCommand::MountAll),
             TrayAction::UnmountAll => self.handle_app_command(AppCommand::UnmountAll),
@@ -4634,20 +4990,18 @@ impl App {
     fn handle_app_command(&mut self, command: AppCommand) -> Task<Message> {
         match command {
             AppCommand::ShowMain => self.show_main_window(),
+            AppCommand::OpenSaiDirectory(directory) => self.open_sai_directory(directory),
             AppCommand::ShowTransfers => {
-                self.screen = Screen::TransferCenter;
-                self.status = self.locale().text(TextKey::TransferCenter).into();
-                diagnostic_trace(&format!(
-                    "transfer center shown with {} popup(s)",
-                    usize::from(self.transfer_popup.is_some())
-                ));
-                Task::batch([self.show_main_window(), self.transfer_task()])
+                let transfers = self.open_transfer_center();
+                Task::batch([self.show_main_window(), transfers])
             }
             AppCommand::Mount { id } => self.handle_mount_command(id, MountOperation::Mount),
             AppCommand::Unmount { id } => self.handle_mount_command(id, MountOperation::Unmount),
             AppCommand::Open { id } => self.open_mountpoint(id),
             AppCommand::RefreshPath { path } => {
-                self.status = self.locale().text(TextKey::Refreshing).into();
+                self.status = self
+                    .program_log
+                    .info(self.locale().text(TextKey::Refreshing).into());
                 let generation = self.claim_status_generation();
                 let expected_status = self.status.clone();
                 let service = self.service.clone();
@@ -4671,10 +5025,14 @@ impl App {
             }
             AppCommand::Refresh { id, relative_dir } => {
                 if !self.mount_targets.iter().any(|server| server.id == id) {
-                    self.status = self.locale().text(TextKey::ConnectionGone).into();
+                    self.status = self
+                        .program_log
+                        .warning(self.locale().text(TextKey::ConnectionGone).into());
                     return Task::none();
                 }
-                self.status = self.locale().text(TextKey::Refreshing).into();
+                self.status = self
+                    .program_log
+                    .info(self.locale().text(TextKey::Refreshing).into());
                 let generation = self.claim_status_generation();
                 let expected_status = self.status.clone();
                 let service = self.service.clone();
@@ -4723,13 +5081,9 @@ impl App {
                     .filter(|server| self.paths.state_file(&server.id).exists())
                     .map(|server| server.id.clone())
                     .collect::<Vec<_>>();
-                let (unsafe_ids, safe_ids): (Vec<_>, Vec<_>) = ids.into_iter().partition(|id| {
-                    unmount_needs_confirmation(
-                        self.transfers.get(id),
-                        self.transfer_errors.contains_key(id),
-                        self.synced_polls.get(id).copied().unwrap_or(0),
-                    )
-                });
+                let (unsafe_ids, safe_ids): (Vec<_>, Vec<_>) = ids
+                    .into_iter()
+                    .partition(|id| !self.mount_feedback.synced(id));
                 let mut tasks = safe_ids
                     .into_iter()
                     .map(|id| self.handle_mount_command(id, MountOperation::Unmount))
@@ -4746,12 +5100,12 @@ impl App {
                 if self.busy.is_empty() {
                     self.request_exit()
                 } else {
-                    self.status = match self.locale() {
+                    self.status = self.program_log.info(match self.locale() {
                         Locale::English => {
                             "Finish the active mount operation before replacing this version".into()
                         }
                         Locale::Chinese => "请等待当前挂载操作完成后再替换版本".into(),
-                    };
+                    });
                     Task::none()
                 }
             }
@@ -4775,7 +5129,7 @@ impl App {
             self.pending_commands.push_back(command);
             return Task::none();
         }
-        self.start_mount_operation(id, Some(operation))
+        self.start_mount_operation(id, operation)
     }
 
     fn take_pending_command(&mut self, id: &str) -> Option<AppCommand> {
@@ -4787,6 +5141,39 @@ impl App {
             )
         })?;
         self.pending_commands.remove(position)
+    }
+
+    fn restore_reorder_original(&mut self) {
+        if let Some(original) = self.reorder_original.take() {
+            let by_id = self
+                .servers
+                .iter()
+                .cloned()
+                .map(|server| (server.id.clone(), server))
+                .collect::<HashMap<_, _>>();
+            self.servers = original
+                .into_iter()
+                .filter_map(|id| by_id.get(&id).cloned())
+                .collect();
+            self.refresh_mount_targets();
+        }
+    }
+
+    fn open_sai_directory(&mut self, directory: SaiDirectory) -> Task<Message> {
+        self.ui.close_overlays();
+        let open =
+            self.directory_link
+                .begin(directory, &self.paths, self.editor.sai.pending_login());
+        Task::batch([self.show_main_window(), open.map(Message::DirectoryLink)])
+    }
+
+    fn finish_exit(&mut self) -> Task<Message> {
+        self.editor.sai.reset();
+        if self.directory_link.request_exit() {
+            iced::exit()
+        } else {
+            Task::none()
+        }
     }
 
     fn activate_main_window(&self) -> Task<Message> {
@@ -4815,7 +5202,9 @@ impl App {
         if self.tray.is_none() {
             return self.request_exit();
         }
-        self.status = self.locale().text(TextKey::RunningInBackground).into();
+        self.status = self
+            .program_log
+            .warning(self.locale().text(TextKey::RunningInBackground).into());
         let main_window = self.main_window;
         diagnostic_trace(&format!("closing main window to tray {main_window:?}"));
         self.main_window_ready = false;
@@ -4827,27 +5216,14 @@ impl App {
         if self.exit_confirmation_open {
             return Task::none();
         }
-        let active = self
-            .transfers
-            .values()
-            .filter(|snapshot| transfer_is_active(snapshot))
-            .count();
-        let unknown = self
-            .mount_targets
-            .iter()
-            .filter(|server| self.mount_statuses.get(&server.id) == Some(&MountStatus::Mounted))
-            .filter(|server| {
-                self.transfer_errors.contains_key(&server.id)
-                    || !self.transfers.contains_key(&server.id)
-            })
-            .count();
+        let (active, unknown) = self.pending_transfer_counts();
         let interactive_sessions = self
             .interactive_terminals
             .values()
             .filter(|session| interactive_terminal_is_live(session.lifecycle))
             .count();
         if active == 0 && unknown == 0 && interactive_sessions == 0 {
-            return iced::exit();
+            return self.finish_exit();
         }
         self.exit_confirmation_open = true;
         let description = self
@@ -4867,10 +5243,51 @@ impl App {
         )
     }
 
+    fn refresh_mount_targets(&mut self) {
+        self.mount_targets = self
+            .servers
+            .iter()
+            .flat_map(ServerConfig::mount_targets)
+            .collect();
+        let ids: HashSet<_> = self
+            .mount_targets
+            .iter()
+            .map(|target| target.id.as_str())
+            .collect();
+        self.mount_feedback.retain(|id| ids.contains(id));
+        self.mount_observations
+            .retain(|id, _| ids.contains(id.as_str()));
+        self.status_reads.retain(|id, _| ids.contains(id.as_str()));
+        self.pending_unmount_after_sync
+            .retain(|id| ids.contains(id.as_str()));
+        self.confirmed_unmounts
+            .retain(|id| ids.contains(id.as_str()));
+    }
+
+    fn mount_status(&self, id: &str) -> Option<MountStatus> {
+        self.mount_observations
+            .get(id)
+            .and_then(|value| value.as_ref().ok())
+            .map(|(status, _)| *status)
+    }
+    fn observed_mountpoint(&self, id: &str) -> Option<&Path> {
+        self.mount_observations
+            .get(id)
+            .and_then(|value| value.as_ref().ok())
+            .filter(|(status, _)| matches!(status, MountStatus::Mounted | MountStatus::Starting))
+            .and_then(|(_, path)| path.as_deref())
+    }
+    fn mount_status_unavailable(&self, id: &str) -> bool {
+        self.mount_observations.get(id).is_some_and(Result::is_err)
+    }
+
     fn mapping_can_modify(&self, id: &str) -> bool {
+        if self.mount_status_unavailable(id) {
+            return false;
+        }
         mapping_is_editable(
             self.busy.contains(id),
-            self.mount_statuses.get(id).copied(),
+            self.mount_status(id),
             self.pending_interactive_mounts.contains(id),
             self.mount_targets
                 .iter()
@@ -4886,9 +5303,7 @@ impl App {
             .filter(|s| s.connection_id() == id)
             .all(|s| {
                 !self.busy.contains(&s.id)
-                    && interactive_session_can_restart_or_end(
-                        self.mount_statuses.get(&s.id).copied(),
-                    )
+                    && interactive_session_can_restart_or_end(self.mount_status(&s.id))
             })
     }
 
@@ -4900,11 +5315,11 @@ impl App {
             && self.mapping_can_modify(id)
     }
 
-    fn save_connection(&mut self) -> Task<Message> {
-        if self.editor_saving || self.connection_list_saving || self.sai_setup.in_progress() {
+    fn save_connection(&mut self, mount_after_save: bool) -> Task<Message> {
+        if self.editor_saving || self.connection_list_saving || self.editor.sai.in_progress() {
             return Task::none();
         }
-        if let Some(draft) = &self.connection_draft
+        if let Some(draft) = &self.editor.draft
             && let Some(previous) = draft
                 .editing_id
                 .as_ref()
@@ -4913,7 +5328,7 @@ impl App {
         {
             let previous = previous.clone();
             let mut next = previous.clone();
-            next.remote_path = draft.remote_path.trim().to_owned();
+            next.remote_path.clone_from(&draft.remote_path);
             next.mountpoint = draft.mountpoint.trim().to_owned();
             next.mounts = draft.mounts.clone();
             next.primary_mount = draft.primary_mount;
@@ -4926,10 +5341,11 @@ impl App {
             if let Err(error) =
                 mountmate_core::connection::validate_mount_mappings(&next, &self.servers)
             {
-                self.status = error;
+                self.status = self.program_log.error(error);
                 return Task::none();
             }
             self.editor_saving = true;
+            self.mount_after_save_server_id = mount_after_save.then(|| previous.id.clone());
             let paths = self.paths.clone();
             return Task::perform(
                 async move {
@@ -4956,30 +5372,37 @@ impl App {
             );
         }
         if self
-            .connection_draft
+            .editor
+            .draft
             .as_ref()
             .is_some_and(|draft| draft.source == ConnectionSource::SshConfigBatch)
         {
             return self.save_ssh_batch();
         }
-        let Some(draft) = &self.connection_draft else {
+        let Some(draft) = &self.editor.draft else {
             return Task::none();
         };
         if draft.primary_mount
             && mountpoint_choice(&draft.mountpoint) == "custom"
-            && !self.mountpoint_preflight.allows_save()
+            && !self.editor.preflight.allows_save()
         {
             return Task::none();
         }
         let validated = match draft.validate(&self.servers) {
             Ok(validated) => validated,
             Err(error) => {
-                self.status = localize_draft_error(self.locale(), &error);
+                let message = localize_draft_error(self.locale(), &error);
+                self.editor.notice = Some(message.clone());
+                self.status = self.program_log.error(message);
                 return Task::none();
             }
         };
+        self.editor.notice = None;
         self.editor_saving = true;
-        self.status = self.locale().text(TextKey::SavingConnection).into();
+        self.mount_after_save_server_id = mount_after_save.then(|| validated.server.id.clone());
+        self.status = self
+            .program_log
+            .info(self.locale().text(TextKey::SavingConnection).into());
         let service = self.service.clone();
         let paths = self.paths.clone();
         let locale = self.locale();
@@ -4989,144 +5412,17 @@ impl App {
             .and_then(|id| self.servers.iter().find(|server| server.id == id))
             .cloned();
         let credential_storage = self.settings.credential_storage;
-        let custom_mountpoint = (validated.server.primary_mount
-            && mountpoint_choice(&validated.server.mountpoint) == "custom")
-            .then(|| validated.server.mountpoint.clone());
         Task::perform(
             async move {
                 tokio::task::spawn_blocking(move || {
-                    if let Some(mountpoint) = custom_mountpoint {
-                        let home = directories::BaseDirs::new()
-                            .map(|directories| directories.home_dir().to_owned())
-                            .unwrap_or_else(|| PathBuf::from("."));
-                        preflight_custom_mountpoint(&mountpoint, &home)
-                            .map_err(|error| error.to_string())?;
-                    }
-                    for mapping in &validated.server.mounts {
-                        if mountpoint_choice(&mapping.mountpoint) == "custom" {
-                            let home = directories::BaseDirs::new()
-                                .map(|d| d.home_dir().to_owned())
-                                .unwrap_or_default();
-                            preflight_custom_mountpoint(&mapping.mountpoint, &home)
-                                .map_err(|e| e.to_string())?;
-                        }
-                    }
-                    let server_id = validated.server.id.clone();
-                    let password = prepare_secret_action(
+                    configuration::save_connection(
+                        &paths,
                         &service,
+                        validated,
+                        previous,
                         credential_storage,
-                        &server_id,
-                        CredentialKind::Password,
-                        &validated.password,
-                    )?;
-                    let key_passphrase = match prepare_secret_action(
-                        &service,
-                        credential_storage,
-                        &server_id,
-                        CredentialKind::KeyPassphrase,
-                        &validated.key_passphrase,
-                    ) {
-                        Ok(prepared) => prepared,
-                        Err(error) => {
-                            let _ = rollback_prepared_secret(&password);
-                            return Err(error);
-                        }
-                    };
-                    let mut server = match validated
-                        .apply_secrets(password.obscured.clone(), key_passphrase.obscured.clone())
-                    {
-                        Ok(server) => server,
-                        Err(error) => {
-                            let _ = rollback_prepared_secrets([&password, &key_passphrase]);
-                            return Err(localize_draft_error(locale, &error));
-                        }
-                    };
-                    password.apply(&mut server);
-                    key_passphrase.apply(&mut server);
-                    let managed_snapshot = match capture_managed_profile(previous.as_ref()) {
-                        Ok(snapshot) => snapshot,
-                        Err(error) => {
-                            let rollback = rollback_prepared_secrets([&password, &key_passphrase]);
-                            return Err(match rollback {
-                                Ok(()) => error,
-                                Err(rollback) => {
-                                    format!("{error}; credential rollback failed: {rollback}")
-                                }
-                            });
-                        }
-                    };
-                    if let Err(error) = prepare_managed_ssh_server(&mut server, &Platform) {
-                        let rollback = rollback_prepared_secrets([&password, &key_passphrase]);
-                        return Err(match rollback {
-                            Ok(()) => error.to_string(),
-                            Err(rollback) => {
-                                format!("{error}; credential rollback failed: {rollback}")
-                            }
-                        });
-                    }
-                    let servers = match storage::upsert_server(&paths, server.clone()) {
-                        Ok(servers) => servers,
-                        Err(error) => {
-                            let managed_rollback = rollback_prepared_managed_profile(
-                                &server,
-                                managed_snapshot.as_ref(),
-                            );
-                            let credential_rollback =
-                                rollback_prepared_secrets([&password, &key_passphrase]);
-                            let mut message = error.to_string();
-                            if let Err(rollback) = managed_rollback {
-                                message.push_str(&format!(
-                                    "; managed SSH rollback failed: {rollback}"
-                                ));
-                            }
-                            if let Err(rollback) = credential_rollback {
-                                message
-                                    .push_str(&format!("; credential rollback failed: {rollback}"));
-                            }
-                            return Err(message);
-                        }
-                    };
-                    let mut cleanup_errors = Vec::new();
-                    if let Some(previous) = &previous {
-                        if previous.ssh_config_managed
-                            && (!server.ssh_config_managed
-                                || previous.managed_ssh_config_path
-                                    != server.managed_ssh_config_path)
-                            && let Err(error) = remove_managed_ssh_server(previous)
-                        {
-                            cleanup_errors.push(match locale {
-                                Locale::English => {
-                                    format!("old managed SSH cleanup failed: {error}")
-                                }
-                                Locale::Chinese => {
-                                    format!("旧托管 SSH 配置清理失败：{error}")
-                                }
-                            });
-                        }
-                        if let Err(error) = delete_retired_connection_credentials(previous, &server)
-                        {
-                            cleanup_errors.push(match locale {
-                                Locale::English => {
-                                    format!("retired credential cleanup failed: {error}")
-                                }
-                                Locale::Chinese => {
-                                    format!("旧系统凭据清理失败：{error}")
-                                }
-                            });
-                        }
-                    }
-                    let warning = (!cleanup_errors.is_empty()).then(|| match locale {
-                        Locale::English => {
-                            format!("Connection saved; {}", cleanup_errors.join("; "))
-                        }
-                        Locale::Chinese => {
-                            format!("连接已保存，但{}", cleanup_errors.join("；"))
-                        }
-                    });
-                    if let Some(warning) = &warning {
-                        diagnostic_trace(warning);
-                    }
-                    Ok(ServerMutation { servers, warning })
+                        locale,
+                    )
                 })
                 .await
                 .unwrap_or_else(|error| Err(error.to_string()))
@@ -5136,7 +5432,7 @@ impl App {
     }
 
     fn start_mountpoint_preflight(&mut self) -> Task<Message> {
-        let Some(draft) = &self.connection_draft else {
+        let Some(draft) = &self.editor.draft else {
             self.invalidate_mountpoint_preflight();
             return Task::none();
         };
@@ -5145,13 +5441,13 @@ impl App {
             return Task::none();
         }
         let value = if draft.mountpoint == CUSTOM_MOUNTPOINT_PENDING {
-            self.connection_custom_mountpoint.trim().to_owned()
+            self.editor.custom_mountpoint.trim().to_owned()
         } else {
             draft.mountpoint.trim().to_owned()
         };
         if value.is_empty() {
-            self.mountpoint_preflight_queue.replace(None);
-            self.mountpoint_preflight = MountpointPreflight::Invalid {
+            self.editor.preflight_queue.replace(None);
+            self.editor.preflight = MountpointPreflight::Invalid {
                 value,
                 error: match self.locale() {
                     Locale::English => "Select a custom mountpoint".into(),
@@ -5160,8 +5456,8 @@ impl App {
             };
             return Task::none();
         }
-        self.mountpoint_preflight = MountpointPreflight::Checking(value.clone());
-        let generation = self.mountpoint_preflight_queue.replace(Some(value));
+        self.editor.preflight = MountpointPreflight::Checking(value.clone());
+        let generation = self.editor.preflight_queue.replace(Some(value));
         Task::perform(
             async move {
                 tokio::time::sleep(Duration::from_millis(300)).await;
@@ -5172,12 +5468,12 @@ impl App {
     }
 
     fn invalidate_mountpoint_preflight(&mut self) {
-        self.mountpoint_preflight_queue.replace(None);
-        self.mountpoint_preflight = MountpointPreflight::NotRequired;
+        self.editor.preflight_queue.replace(None);
+        self.editor.preflight = MountpointPreflight::NotRequired;
     }
 
     fn run_ready_mountpoint_preflight(&mut self) -> Task<Message> {
-        let Some(pending) = self.mountpoint_preflight_queue.take_ready() else {
+        let Some(pending) = self.editor.preflight_queue.take_ready() else {
             return Task::none();
         };
         let generation = pending.generation;
@@ -5207,17 +5503,20 @@ impl App {
     }
 
     fn load_ssh_config(&mut self) -> Task<Message> {
-        if self.ssh_import_loading {
+        if self.editor.import_loading {
             return Task::none();
         }
-        let Some(draft) = &self.connection_draft else {
+        let Some(draft) = &self.editor.draft else {
             return Task::none();
         };
         let config_path = PathBuf::from(draft.ssh_config_path.trim());
         if config_path.as_os_str().is_empty() {
-            self.status = self.locale().text(TextKey::SshConfigPathRequired).into();
+            let message: String = self.locale().text(TextKey::SshConfigPathRequired).into();
+            self.editor.notice = Some(message.clone());
+            self.status = self.program_log.warning(message);
             return Task::none();
         }
+        self.editor.notice = None;
         let existing = self.servers.clone();
         let protected: HashSet<_> = existing
             .iter()
@@ -5227,10 +5526,11 @@ impl App {
         let service = self.service.clone();
         let batch_source = draft.batch_import_source;
         let result_path = config_path.clone();
-        self.ssh_import_loading = true;
-        self.status = self
-            .locale()
-            .loading_path(&config_path.display().to_string());
+        self.editor.import_loading = true;
+        self.status = self.program_log.info(
+            self.locale()
+                .loading_path(&config_path.display().to_string()),
+        );
         Task::perform(
             async move {
                 tokio::task::spawn_blocking(move || {
@@ -5254,18 +5554,24 @@ impl App {
     }
 
     fn save_ssh_batch(&mut self) -> Task<Message> {
-        let Some(plan) = &self.ssh_import_plan else {
-            self.status = self.locale().text(TextKey::LoadSshBeforeImport).into();
+        let Some(plan) = &self.editor.import_plan else {
+            let message: String = self.locale().text(TextKey::LoadSshBeforeImport).into();
+            self.editor.notice = Some(message.clone());
+            self.status = self.program_log.warning(message);
             return Task::none();
         };
-        let updates = match plan.apply(&self.ssh_import_actions, &self.servers) {
+        let updates = match plan.apply(&self.editor.import_actions, &self.servers) {
             Ok(updates) if !updates.is_empty() => updates,
             Ok(_) => {
-                self.status = self.locale().text(TextKey::SelectSshHost).into();
+                let message: String = self.locale().text(TextKey::SelectSshHost).into();
+                self.editor.notice = Some(message.clone());
+                self.status = self.program_log.warning(message);
                 return Task::none();
             }
             Err(error) => {
-                self.status = localize_draft_error(self.locale(), &error);
+                let message = localize_draft_error(self.locale(), &error);
+                self.editor.notice = Some(message.clone());
+                self.status = self.program_log.error(message);
                 return Task::none();
             }
         };
@@ -5273,11 +5579,17 @@ impl App {
             .iter()
             .any(|s| self.servers.iter().any(|old| old.id == s.id) && !self.can_modify(&s.id))
         {
-            self.status = connection_settings_locked_help(self.locale()).into();
+            let message: String = connection_settings_locked_help(self.locale()).into();
+            self.editor.notice = Some(message.clone());
+            self.status = self.program_log.warning(message);
             return Task::none();
         }
+        self.editor.notice = None;
         self.editor_saving = true;
-        self.status = self.locale().saving_connections(updates.len());
+        self.mount_after_save_server_id = None;
+        self.status = self
+            .program_log
+            .info(self.locale().saving_connections(updates.len()));
         let paths = self.paths.clone();
         let previous_servers = self.servers.clone();
         let locale = self.locale();
@@ -5329,7 +5641,7 @@ impl App {
         let mut settings = match draft.build(&self.settings, self.locale()) {
             Ok(settings) => settings,
             Err(error) => {
-                self.status = error;
+                self.status = self.program_log.error(error);
                 return Task::none();
             }
         };
@@ -5337,130 +5649,28 @@ impl App {
         let preference_updates = match connection_preference_updates(draft, self.locale()) {
             Ok(updates) => updates,
             Err(error) => {
-                self.status = error;
+                self.status = self.program_log.error(error);
                 return Task::none();
             }
         };
         self.editor_saving = true;
-        self.status = self.locale().text(TextKey::SavingSettings).into();
+        self.status = self
+            .program_log
+            .info(self.locale().text(TextKey::SavingSettings).into());
         let paths = self.paths.clone();
-        let result_settings = settings.clone();
-        let previous_settings = self.settings.clone();
-        let previous_servers = self.servers.clone();
+        let change = configuration::SettingsChange {
+            settings,
+            previous_settings: self.settings.clone(),
+            previous_servers: self.servers.clone(),
+            preference_updates,
+        };
         let service = self.service.clone();
         let locale = self.locale();
         let startup_lock = self.startup_integration_lock.clone();
         Task::perform(
             async move {
                 tokio::task::spawn_blocking(move || {
-                    let storage_changed =
-                        settings.credential_storage != previous_settings.credential_storage;
-                    if storage_changed {
-                        diagnostic_trace(&credential_presence_summary(
-                            "before",
-                            &previous_servers,
-                        ));
-                    }
-                    let credential_migration = if storage_changed {
-                        Some(migrate_servers_for_storage(
-                            &paths,
-                            &service,
-                            &previous_servers,
-                            settings.credential_storage,
-                        )?)
-                    } else {
-                        None
-                    };
-                    let migrated_servers = match storage::update_server_preferences_batch(
-                        &paths,
-                        &preference_updates,
-                    ) {
-                        Ok(servers) => servers,
-                        Err(error) => {
-                            return Err(rollback_credential_storage_change(
-                                &paths,
-                                &previous_servers,
-                                credential_migration.as_ref(),
-                                error.to_string(),
-                            ));
-                        }
-                    };
-                    if storage_changed {
-                        diagnostic_trace(&credential_presence_summary("after", &migrated_servers));
-                    }
-                    if storage_changed && settings.credential_storage == CredentialStorage::System {
-                        for server in &migrated_servers {
-                            if let Err(error) =
-                                clear_rclone_remote_secrets(&paths, server.remote_name())
-                            {
-                                return Err(rollback_credential_storage_change(
-                                    &paths,
-                                    &previous_servers,
-                                    credential_migration.as_ref(),
-                                    error.to_string(),
-                                ));
-                            }
-                        }
-                    }
-                    if let Err(error) = storage::save_settings(&paths, &settings) {
-                        let mut message = rollback_credential_storage_change(
-                            &paths,
-                            &previous_servers,
-                            credential_migration.as_ref(),
-                            error.to_string(),
-                        );
-                        if credential_migration.is_none() {
-                            let rollback_updates = previous_servers
-                                .iter()
-                                .map(|server| storage::ServerPreferenceUpdate {
-                                    id: server.id.clone(),
-                                    tags: None,
-                                    auto_mount_at_login: Some(server.auto_mount_at_login),
-                                })
-                                .collect::<Vec<_>>();
-                            if let Err(rollback) = storage::update_server_preferences_batch(
-                                &paths,
-                                &rollback_updates,
-                            ) {
-                                message.push_str(&format!(
-                                    "; login-startup rollback failed: {rollback}"
-                                ));
-                            }
-                        }
-                        return Err(message);
-                    }
-                    let mut warnings = Vec::new();
-                    if let Err(error) = reconcile_login_startup(&paths, &startup_lock) {
-                        warnings.push(match locale {
-                            Locale::English => format!(
-                                "settings were saved, but login startup integration will be retried next launch: {error}"
-                            ),
-                            Locale::Chinese => format!(
-                                "设置已保存，但登录自启集成失败，将在下次启动时重试：{error}"
-                            ),
-                        });
-                    }
-                    if storage_changed
-                        && settings.credential_storage == CredentialStorage::Obscure
-                        && let Some(error) = credential_migration
-                            .as_ref()
-                            .and_then(|migration| migration.retire_system_references().err())
-                    {
-                        warnings.push(match locale {
-                            Locale::English => format!(
-                                "some retired vault entries could not be removed: {error}"
-                            ),
-                            Locale::Chinese => {
-                                format!("部分旧系统凭据无法删除：{error}")
-                            }
-                        });
-                    }
-                    let warning = (!warnings.is_empty()).then(|| warnings.join("; "));
-                    Ok(SettingsMutation {
-                        settings: result_settings,
-                        servers: migrated_servers,
-                        warning,
-                    })
+                    configuration::save_settings(&paths, &service, change, &startup_lock, locale)
                 })
                 .await
                 .unwrap_or_else(|error| Err(error.to_string()))
@@ -5470,14 +5680,15 @@ impl App {
     }
 
     fn file_manager_menu_task(&mut self, register: bool) -> Task<Message> {
-        self.status = self
-            .locale()
-            .text(if register {
-                TextKey::RegisteringFileManagerMenu
-            } else {
-                TextKey::RemovingFileManagerMenu
-            })
-            .into();
+        self.status = self.program_log.info(
+            self.locale()
+                .text(if register {
+                    TextKey::RegisteringFileManagerMenu
+                } else {
+                    TextKey::RemovingFileManagerMenu
+                })
+                .into(),
+        );
         let integration = self.startup_integration_lock.clone();
         Task::perform(
             async move {
@@ -5576,14 +5787,14 @@ impl App {
         }
         if !winfsp::installer_is_embedded() {
             self.win_fsp_pending_mounts.clear();
-            self.status = match self.locale() {
+            self.status = self.program_log.info(match self.locale() {
                 Locale::English => format!(
                     "This source build does not include the Windows mounting component. Install WinFsp from {WINFSP_INSTALL_URL}, then retry mounting."
                 ),
                 Locale::Chinese => format!(
                     "此源码构建未附带 Windows 底层挂载组件。请从 {WINFSP_INSTALL_URL} 安装 WinFsp 后重试挂载。"
                 ),
-            };
+            });
             return Task::none();
         }
         self.win_fsp_install_pending = true;
@@ -5642,25 +5853,26 @@ impl App {
             .as_ref()
             .and_then(|info| info.asset.clone())
         else {
-            self.status = self
-                .update_info
-                .as_ref()
-                .and_then(|info| info.trust_error.as_ref())
-                .map_or_else(
-                    || match self.locale() {
-                        Locale::English => {
-                            "This release has no verified asset for this platform".into()
-                        }
-                        Locale::Chinese => "此版本没有适用于当前平台的已验证安装包".into(),
-                    },
-                    |error| automatic_install_blocked_message(self.locale(), error),
-                );
+            self.status = self.program_log.error(
+                self.update_info
+                    .as_ref()
+                    .and_then(|info| info.trust_error.as_ref())
+                    .map_or_else(
+                        || match self.locale() {
+                            Locale::English => {
+                                "This release has no verified asset for this platform".into()
+                            }
+                            Locale::Chinese => "此版本没有适用于当前平台的已验证安装包".into(),
+                        },
+                        |error| automatic_install_blocked_message(self.locale(), error),
+                    ),
+            );
             return Task::none();
         };
         let executable = match std::env::current_exe() {
             Ok(executable) => executable,
             Err(error) => {
-                self.status = error.to_string();
+                self.status = self.program_log.error(error.to_string());
                 return Task::none();
             }
         };
@@ -5669,10 +5881,10 @@ impl App {
         }
         self.update_downloading = true;
         self.update_error = None;
-        self.status = match self.locale() {
+        self.status = self.program_log.info(match self.locale() {
             Locale::English => "Downloading and verifying update...".into(),
             Locale::Chinese => "正在下载并验证更新...".into(),
-        };
+        });
         let paths = self.paths.clone();
         let progress = self.update_progress.clone();
         Task::perform(
@@ -5703,20 +5915,7 @@ impl App {
         if self.block_update_for_interactive_mounts() {
             return Task::none();
         }
-        let active = self
-            .transfers
-            .values()
-            .filter(|snapshot| transfer_is_active(snapshot))
-            .count();
-        let unknown = self
-            .mount_targets
-            .iter()
-            .filter(|server| self.mount_statuses.get(&server.id) == Some(&MountStatus::Mounted))
-            .filter(|server| {
-                self.transfer_errors.contains_key(&server.id)
-                    || !self.transfers.contains_key(&server.id)
-            })
-            .count();
+        let (active, unknown) = self.pending_transfer_counts();
         if active == 0 && unknown == 0 {
             return self.launch_prepared_update();
         }
@@ -5754,15 +5953,15 @@ impl App {
         };
         match prepared.launch() {
             Ok(_) => {
-                self.status = match self.locale() {
+                self.status = self.program_log.info(match self.locale() {
                     Locale::English => "Restarting into the verified update...".into(),
                     Locale::Chinese => "正在重启并应用已验证更新...".into(),
-                };
-                iced::exit()
+                });
+                self.finish_exit()
             }
             Err(error) => {
                 self.update_error = Some(error.to_string());
-                self.status = error.to_string();
+                self.status = self.program_log.error(error.to_string());
                 Task::none()
             }
         }
@@ -5775,7 +5974,7 @@ impl App {
             .filter(|server| {
                 interactive_mount_blocks_update(
                     server.connection_method,
-                    self.mount_statuses.get(&server.id).copied(),
+                    self.mount_status(&server.id),
                     self.busy.contains(&server.id),
                     self.interactive_terminals
                         .get(&server.id)
@@ -5801,11 +6000,15 @@ impl App {
             prepared.cancel();
         }
         self.update_error = Some(message.clone());
-        self.status = message;
+        self.status = self.program_log.info(message);
         true
     }
 
-    fn status_task(&mut self, policy: StatusPublishPolicy) -> Task<Message> {
+    fn status_task(
+        &mut self,
+        policy: StatusPublishPolicy,
+        requested: Option<Vec<String>>,
+    ) -> Task<Message> {
         let (generation, expected_status) = match policy {
             StatusPublishPolicy::Silent => (None, None),
             StatusPublishPolicy::Initial | StatusPublishPolicy::UserRefresh => {
@@ -5814,23 +6017,57 @@ impl App {
             }
         };
         let service = self.service.clone();
-        let ids: Vec<_> = self
-            .mount_targets
-            .iter()
-            .map(|server| server.id.clone())
+        let targeted = requested.is_some();
+        let ids = requested.unwrap_or_else(|| {
+            self.mount_targets
+                .iter()
+                .map(|server| server.id.clone())
+                .collect()
+        });
+        let ids: Vec<_> = ids
+            .into_iter()
+            .filter(|id| {
+                !self.busy.contains(id)
+                    && (!matches!(policy, StatusPublishPolicy::Silent)
+                        || !self.status_reads.contains_key(id))
+                    && (!targeted
+                        || self.mount_status_unavailable(id)
+                        || matches!(
+                            self.mount_status(id),
+                            Some(MountStatus::Mounted | MountStatus::Starting)
+                        ))
+            })
+            .collect();
+        if ids.is_empty() {
+            return Task::none();
+        }
+        let requests: Vec<_> = ids
+            .into_iter()
+            .map(|id| {
+                let request =
+                    begin_mount_read(&id, &mut self.next_status_read, &mut self.status_reads);
+                (id, request)
+            })
             .collect();
         Task::perform(
             async move {
+                let failure_requests = requests.clone();
                 tokio::task::spawn_blocking(move || {
-                    ids.into_iter()
-                        .map(|id| {
-                            let result = service.status(&id).map_err(|error| error.to_string());
-                            (id, result)
+                    requests
+                        .into_iter()
+                        .map(|(id, request)| {
+                            let result = service.observe(&id).map_err(|error| error.to_string());
+                            (id, request, result)
                         })
                         .collect()
                 })
                 .await
-                .unwrap_or_else(|error| vec![(String::new(), Err(error.to_string()))])
+                .unwrap_or_else(|error| {
+                    failure_requests
+                        .into_iter()
+                        .map(|(id, request)| (id, request, Err(error.to_string())))
+                        .collect()
+                })
             },
             move |results| Message::StatusesLoaded {
                 policy,
@@ -5849,10 +6086,10 @@ impl App {
             return Task::none();
         }
         self.connection_list_saving = true;
-        self.status = match self.locale() {
+        self.status = self.program_log.info(match self.locale() {
             Locale::English => "Saving connection tags...".into(),
             Locale::Chinese => "正在保存连接标签…".into(),
-        };
+        });
         let paths = self.paths.clone();
         Task::perform(
             async move {
@@ -5885,7 +6122,7 @@ impl App {
             .mount_targets
             .iter()
             .filter(|server| {
-                self.mount_statuses.get(&server.id) == Some(&MountStatus::Mounted)
+                self.mount_status(&server.id) == Some(MountStatus::Mounted)
                     && !self.busy.contains(&server.id)
             })
             .cloned()
@@ -5895,47 +6132,50 @@ impl App {
             self.capacity_refresh_pending = false;
             return Task::none();
         }
-        for server in &servers {
-            if !self.capacities.contains_key(&server.id) {
-                self.capacity_errors.remove(&server.id);
-            }
-        }
+        let requests: Vec<_> = servers
+            .into_iter()
+            .map(|server| {
+                let request = self.mount_feedback.start_read(&server.id);
+                (server, request)
+            })
+            .collect();
         self.capacity_refreshing = true;
         let service = self.service.clone();
-        let failed_ids = servers
+        let failed_requests = requests
             .iter()
-            .map(|server| server.id.clone())
+            .map(|(_, request)| request.clone())
             .collect::<Vec<_>>();
         Task::perform(
             async move {
                 tokio::task::spawn_blocking(move || {
                     std::thread::scope(|scope| {
-                        let tasks: Vec<_> = servers
+                        let tasks: Vec<_> = requests
                             .into_iter()
-                            .map(|server| {
+                            .map(|(server, request)| {
                                 let service = service.clone();
-                                let id = server.id.clone();
-                                let task_id = id.clone();
                                 let task = scope.spawn(move || {
                                     service.capacity(&server).map_err(|error| error.to_string())
                                 });
-                                (task_id, task)
+                                (request, task)
                             })
                             .collect();
                         tasks
                             .into_iter()
-                            .map(|(id, task)| match task.join() {
-                                Ok(result) => (id, result),
-                                Err(_) => (id, Err("capacity worker panicked".into())),
+                            .map(|(request, task)| {
+                                (
+                                    request,
+                                    task.join()
+                                        .unwrap_or_else(|_| Err("capacity worker panicked".into())),
+                                )
                             })
                             .collect()
                     })
                 })
                 .await
                 .unwrap_or_else(|error| {
-                    failed_ids
+                    failed_requests
                         .into_iter()
-                        .map(|id| (id, Err(error.to_string())))
+                        .map(|request| (request, Err(error.to_string())))
                         .collect()
                 })
             },
@@ -5947,143 +6187,63 @@ impl App {
         if self.transfer_refreshing {
             return Task::none();
         }
-        let ids: Vec<_> = self
+        let requests: Vec<_> = self
             .mount_targets
             .iter()
             .filter(|server| {
-                self.mount_statuses.get(&server.id) == Some(&MountStatus::Mounted)
+                self.mount_status(&server.id) == Some(MountStatus::Mounted)
                     && !self.busy.contains(&server.id)
             })
             .map(|server| server.id.clone())
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|id| self.mount_feedback.start_read(&id))
             .collect();
-        if ids.is_empty() {
+        if requests.is_empty() {
             return set_native_global_progress(self.main_window, self.global_progress_state());
         }
         self.transfer_refreshing = true;
         let service = self.service.clone();
-        let failed_ids = ids.clone();
+        let failed_requests = requests.clone();
         Task::perform(
             async move {
                 tokio::task::spawn_blocking(move || {
                     std::thread::scope(|scope| {
-                        let tasks: Vec<_> = ids
+                        let tasks: Vec<_> = requests
                             .into_iter()
-                            .map(|id| {
+                            .map(|request| {
                                 let service = service.clone();
-                                let task_id = id.clone();
+                                let id = request.id.clone();
                                 let task = scope.spawn(move || {
                                     service
                                         .transfer_snapshot(&id)
                                         .map_err(|error| error.to_string())
                                 });
-                                (task_id, task)
+                                (request, task)
                             })
                             .collect();
                         tasks
                             .into_iter()
-                            .map(|(id, task)| match task.join() {
-                                Ok(result) => (id, result),
-                                Err(_) => (id, Err("transfer worker panicked".into())),
+                            .map(|(request, task)| {
+                                (
+                                    request,
+                                    task.join()
+                                        .unwrap_or_else(|_| Err("transfer worker panicked".into())),
+                                )
                             })
                             .collect()
                     })
                 })
                 .await
                 .unwrap_or_else(|error| {
-                    failed_ids
+                    failed_requests
                         .into_iter()
-                        .map(|id| (id, Err(error.to_string())))
+                        .map(|request| (request, Err(error.to_string())))
                         .collect()
                 })
             },
             Message::TransfersLoaded,
         )
-    }
-
-    fn smooth_transfer_snapshot(
-        &mut self,
-        server_id: &str,
-        snapshot: TransferSnapshot,
-    ) -> TransferSnapshot {
-        let history = self
-            .transfer_history
-            .entry(server_id.to_owned())
-            .or_default();
-        Self::smooth_transfer_snapshot_with_history(history, snapshot)
-    }
-
-    fn smooth_transfer_snapshot_with_history(
-        history: &mut TransferProgressHistory,
-        mut snapshot: TransferSnapshot,
-    ) -> TransferSnapshot {
-        let has_work = transfer_is_active(&snapshot);
-        // A new queue after a confirmed idle period starts a fresh progress
-        // session. This prevents bytes from unrelated transfers being mixed.
-        if has_work && !history.active {
-            *history = TransferProgressHistory::default();
-            history.active = true;
-        }
-
-        if history.active {
-            let current_keys: HashSet<String> =
-                snapshot.files.iter().map(transfer_file_key).collect();
-
-            // A file disappearing from a non-empty queue is rclone's normal
-            // completion signal. Do not infer completion when the endpoint
-            // returned no per-file details at all; that can be transient.
-            if !snapshot.files.is_empty() || !has_work {
-                let completed = history
-                    .known_files
-                    .keys()
-                    .filter(|key| !current_keys.contains(*key))
-                    .cloned()
-                    .collect::<Vec<_>>();
-                for key in completed {
-                    if let Some((size, bytes)) = history.known_files.remove(&key) {
-                        history.completed_bytes =
-                            history.completed_bytes.saturating_add(size.max(bytes));
-                    }
-                }
-            }
-
-            for file in &snapshot.files {
-                let key = transfer_file_key(file);
-                let entry = history
-                    .known_files
-                    .entry(key)
-                    .or_insert((file.size, file.bytes));
-                entry.0 = entry.0.max(file.size);
-                entry.1 = entry.1.max(file.bytes);
-            }
-
-            if history.completed_bytes > 0 {
-                let current_queued_bytes = snapshot.queued_bytes;
-                snapshot.queued_bytes = snapshot
-                    .queued_bytes
-                    .saturating_add(history.completed_bytes);
-                snapshot.transferred_bytes = snapshot
-                    .transferred_bytes
-                    .saturating_add(history.completed_bytes);
-                snapshot.percentage = if has_work && current_queued_bytes == 0 {
-                    // rclone can briefly report upload counters without any
-                    // per-file byte total. Keep the percentage indeterminate
-                    // instead of presenting completed bytes as 100%.
-                    0.0
-                } else if snapshot.queued_bytes == 0 {
-                    100.0
-                } else {
-                    (snapshot.transferred_bytes as f64 * 100.0 / snapshot.queued_bytes as f64)
-                        .clamp(0.0, 100.0)
-                };
-            }
-
-            if !has_work {
-                history.active = false;
-                history.known_files.clear();
-            }
-        }
-
-        snapshot
     }
 
     fn reconcile_transfer_popups(&mut self) -> Task<Message> {
@@ -6125,24 +6285,50 @@ impl App {
     }
 
     fn active_transfer_ids(&self) -> HashSet<String> {
-        self.transfers
+        self.mount_targets
             .iter()
-            .filter(|(id, snapshot)| {
-                transfer_is_active(snapshot)
-                    && self.mount_statuses.get(*id) == Some(&MountStatus::Mounted)
+            .filter(|target| {
+                self.mount_status(&target.id) == Some(MountStatus::Mounted)
+                    && self
+                        .mount_feedback
+                        .snapshot(&target.id)
+                        .is_some_and(transfer_is_active)
             })
-            .map(|(id, _)| id.clone())
+            .map(|target| target.id.clone())
             .collect()
     }
 
-    fn close_popups_for_server(&mut self, server_id: &str) -> Task<Message> {
+    fn pending_transfer_counts(&self) -> (usize, usize) {
+        self.mount_targets
+            .iter()
+            .filter(|target| {
+                self.mount_status(&target.id) == Some(MountStatus::Mounted)
+                    || self.mount_status_unavailable(&target.id)
+            })
+            .fold((0, 0), |(active, unknown), target| {
+                let snapshot = self
+                    .mount_feedback
+                    .snapshot(&target.id)
+                    .filter(|_| !self.mount_status_unavailable(&target.id));
+                match snapshot {
+                    Some(snapshot) => (active + usize::from(transfer_is_active(snapshot)), unknown),
+                    None => (active, unknown + 1),
+                }
+            })
+    }
+
+    fn clear_mount_feedback(&mut self, server_id: &str) -> Task<Message> {
         self.dismissed_popups.remove(server_id);
-        self.transfers.remove(server_id);
-        self.transfer_history.remove(server_id);
-        self.transfer_errors.remove(server_id);
-        self.transfer_failures.remove(server_id);
-        self.synced_polls.remove(server_id);
+        self.pending_unmount_after_sync.remove(server_id);
+        self.confirmed_unmounts.remove(server_id);
+        self.mount_feedback.forget(server_id);
         self.notification_tracker.forget(server_id);
+        self.reconcile_transfer_popups()
+    }
+
+    fn invalidate_unreadable_mount_feedback(&mut self, server_id: &str) -> Task<Message> {
+        self.confirmed_unmounts.remove(server_id);
+        self.mount_feedback.forget(server_id);
         self.reconcile_transfer_popups()
     }
 
@@ -6150,19 +6336,10 @@ impl App {
         let mounted = self
             .mount_targets
             .iter()
-            .filter(|server| self.mount_statuses.get(&server.id) == Some(&MountStatus::Mounted));
-        let totals = transfer_totals(mounted.map(|server| {
-            if self.transfer_errors.contains_key(&server.id) {
-                None
-            } else {
-                self.transfers.get(&server.id)
-            }
-        }));
-        let out_of_space = self.transfers.iter().any(|(id, snapshot)| {
-            self.mount_statuses.get(id) == Some(&MountStatus::Mounted) && snapshot.out_of_space
-        });
-
-        global_progress_state(&totals, out_of_space)
+            .filter(|server| self.mount_status(&server.id) == Some(MountStatus::Mounted));
+        let totals =
+            transfer_totals(mounted.map(|server| self.mount_feedback.snapshot(&server.id)));
+        global_progress_state(&totals, totals.out_of_space)
     }
 
     fn interactive_session_ready(&self, id: &str) -> bool {
@@ -6204,10 +6381,11 @@ impl App {
                 session.resume_sent = false;
             }
             self.terminal_error = None;
-            self.status = self
-                .locale()
-                .text(TextKey::InteractiveTerminalStarting)
-                .into();
+            self.status = self.program_log.info(
+                self.locale()
+                    .text(TextKey::InteractiveTerminalStarting)
+                    .into(),
+            );
             self.open_terminal_window(id)
         }
     }
@@ -6254,20 +6432,22 @@ impl App {
                         readiness_check_in_flight: false,
                     },
                 );
-                self.status = self
-                    .locale()
-                    .text(TextKey::InteractiveTerminalStarting)
-                    .into();
+                self.status = self.program_log.info(
+                    self.locale()
+                        .text(TextKey::InteractiveTerminalStarting)
+                        .into(),
+                );
             }
             Err(error) => {
                 diagnostic_trace(&format!(
                     "interactive terminal session creation failed for {id} generation {generation}"
                 ));
                 self.terminal_error = Some((id.clone(), error));
-                self.status = self
-                    .locale()
-                    .text(TextKey::InteractiveTerminalFailed)
-                    .into();
+                self.status = self.program_log.error(
+                    self.locale()
+                        .text(TextKey::InteractiveTerminalFailed)
+                        .into(),
+                );
             }
         }
         self.open_terminal_window(id)
@@ -6299,7 +6479,8 @@ impl App {
         let saving_id = self
             .editor_saving
             .then(|| {
-                self.connection_draft
+                self.editor
+                    .draft
                     .as_ref()
                     .and_then(|draft| draft.editing_id.clone())
             })
@@ -6364,10 +6545,11 @@ impl App {
             session.lifecycle = InteractiveTerminalLifecycle::Exited;
             session.queued_mount = false;
             session.resume_sent = true;
-            self.status = self
-                .locale()
-                .text(TextKey::InteractiveTerminalExited)
-                .into();
+            self.status = self.program_log.info(
+                self.locale()
+                    .text(TextKey::InteractiveTerminalExited)
+                    .into(),
+            );
         }
         Task::none()
     }
@@ -6377,12 +6559,12 @@ impl App {
             return Task::none();
         };
         if !self.session_can_end(&id) {
-            self.status = match self.locale() {
+            self.status = self.program_log.info(match self.locale() {
                 Locale::English => {
                     "Unmount this connection before ending its shared SSH session".into()
                 }
                 Locale::Chinese => "请先卸载此连接，再结束共享 SSH 会话".into(),
-            };
+            });
             return Task::none();
         }
         let window = self.terminal_window.take();
@@ -6410,12 +6592,12 @@ impl App {
             return self.end_interactive_session();
         };
         if !self.session_can_end(&id) {
-            self.status = match self.locale() {
+            self.status = self.program_log.info(match self.locale() {
                 Locale::English => {
                     "Unmount this connection before restarting its shared SSH session".into()
                 }
                 Locale::Chinese => "请先卸载此连接，再重试共享 SSH 会话".into(),
-            };
+            });
             return Task::none();
         }
         self.interactive_terminals.remove(&id);
@@ -6461,24 +6643,15 @@ impl App {
             .map_or_else(Task::none, window::close)
     }
 
-    fn start_mount_operation(
-        &mut self,
-        id: String,
-        requested: Option<MountOperation>,
-    ) -> Task<Message> {
+    fn start_mount_operation(&mut self, id: String, operation: MountOperation) -> Task<Message> {
         if self.editor_saving {
             return Task::none();
         }
-        let current_status = self.mount_statuses.get(&id).copied();
+        let current_status = self.mount_status(&id);
         let mounted = matches!(
             current_status,
             Some(MountStatus::Mounted | MountStatus::Starting)
         );
-        let operation = requested.unwrap_or(if mounted {
-            MountOperation::Unmount
-        } else {
-            MountOperation::Mount
-        });
         if operation == MountOperation::Mount
             && cfg!(windows)
             && !mount_dependency_available(MountBackend::Fuse)
@@ -6488,23 +6661,19 @@ impl App {
                 return Task::none();
             }
             let locale = self.locale();
-            self.status = match locale {
+            self.status = self.program_log.info(match locale {
                 Locale::English => {
                     "Install the Windows mounting component to continue. This is normally a one-time setup.".into()
                 }
                 Locale::Chinese => {
                     "需要先安装 Windows 底层挂载组件，通常只需安装一次。".into()
                 }
-            };
+            });
             return self.win_fsp_install_prompt();
         }
         if operation == MountOperation::Unmount
             && !self.confirmed_unmounts.remove(&id)
-            && unmount_needs_confirmation(
-                self.transfers.get(&id),
-                self.transfer_errors.contains_key(&id),
-                self.synced_polls.get(&id).copied().unwrap_or(0),
-            )
+            && !self.mount_feedback.synced(&id)
         {
             return self.confirm_waiting_unmount(vec![id]);
         }
@@ -6520,7 +6689,9 @@ impl App {
             && !self.interactive_session_ready(&id)
         {
             let Some(server) = server else {
-                self.status = self.locale().text(TextKey::ConnectionGone).into();
+                self.status = self
+                    .program_log
+                    .warning(self.locale().text(TextKey::ConnectionGone).into());
                 return Task::none();
             };
             return self.queue_interactive_mount(id, server);
@@ -6549,25 +6720,36 @@ impl App {
             self.busy.remove(&id);
             return Task::none();
         }
-        self.mount_statuses
-            .insert(id.clone(), MountStatus::Starting);
+        self.status_reads.remove(&id);
+        let close_feedback = self.clear_mount_feedback(&id);
+
+        self.mount_observations
+            .insert(id.clone(), Ok((MountStatus::Starting, None)));
         self.operation_errors.remove(&id);
         let display_name = operation_display_name(server.as_ref(), &id);
-        self.status = match operation {
+        self.status = self.program_log.info(match operation {
             MountOperation::Mount => self.locale().mounting(&display_name),
             MountOperation::Unmount => self.locale().unmounting(&display_name),
-        };
+        });
         let service = self.service.clone();
         let settings = self.settings.clone();
         let locale = self.locale();
         let result_id = id.clone();
-        Task::run(
-            iced::stream::channel(2, async move |mut output| {
-                use iced::futures::SinkExt;
-                let result = match operation {
-                    MountOperation::Mount => {
-                        if let Some(server) = server {
-                            host_key_dialog::mount(service, server, settings, locale, &mut output)
+        Task::batch([
+            close_feedback,
+            Task::run(
+                iced::stream::channel(2, async move |mut output| {
+                    use iced::futures::SinkExt;
+                    let result = match operation {
+                        MountOperation::Mount => {
+                            if let Some(server) = server {
+                                host_key_dialog::mount(
+                                    service,
+                                    server,
+                                    settings,
+                                    locale,
+                                    &mut output,
+                                )
                                 .await
                                 .map(|state| {
                                     state.map(|state| match locale {
@@ -6583,34 +6765,35 @@ impl App {
                                         ),
                                     })
                                 })
-                        } else {
-                            Err(locale.text(TextKey::ConnectionGone).to_owned())
+                            } else {
+                                Err(locale.text(TextKey::ConnectionGone).to_owned())
+                            }
                         }
-                    }
-                    MountOperation::Unmount => tokio::task::spawn_blocking(move || {
-                        service
-                            .unmount(&id)
-                            .map(|()| {
-                                Some(match locale {
-                                    Locale::English => format!("Unmounted {display_name}"),
-                                    Locale::Chinese => format!("已卸载 {display_name}"),
+                        MountOperation::Unmount => tokio::task::spawn_blocking(move || {
+                            service
+                                .unmount(&id)
+                                .map(|()| {
+                                    Some(match locale {
+                                        Locale::English => format!("Unmounted {display_name}"),
+                                        Locale::Chinese => format!("已卸载 {display_name}"),
+                                    })
                                 })
-                            })
-                            .map_err(|error| error.to_string())
-                    })
-                    .await
-                    .unwrap_or_else(|error| Err(error.to_string())),
-                };
-                let _ = output
-                    .send(Message::MountFinished {
-                        id: result_id,
-                        operation,
-                        result,
-                    })
-                    .await;
-            }),
-            |message| message,
-        )
+                                .map_err(|error| error.to_string())
+                        })
+                        .await
+                        .unwrap_or_else(|error| Err(error.to_string())),
+                    };
+                    let _ = output
+                        .send(Message::MountFinished {
+                            id: result_id,
+                            operation,
+                            result,
+                        })
+                        .await;
+                }),
+                |message| message,
+            ),
+        ])
     }
 
     fn confirm_waiting_unmount(&self, ids: Vec<String>) -> Task<Message> {
@@ -6627,25 +6810,39 @@ impl App {
             .join(", ");
         let description = match locale {
             Locale::English => format!(
-                "Uploads are pending or their state is unknown for: {names}.\n\nChoose Yes to wait and unmount automatically after synchronization. Choose No to review the immediate-unmount warning."
+                "Uploads are pending or their state is unknown for: {names}. Choose when to unmount."
             ),
-            Locale::Chinese => format!(
-                "以下挂载仍有待上传内容，或传输状态未知：{names}。\n\n选择“是”将在同步完成后自动取消挂载；选择“否”可继续查看立即取消挂载的风险提示。"
-            ),
+            Locale::Chinese => {
+                format!("以下挂载仍有待上传内容，或传输状态未知：{names}。请选择何时卸载。")
+            }
         };
-        let result_ids = ids.clone();
         Task::perform(
             async move {
-                rfd::AsyncMessageDialog::new()
+                let (wait, now, cancel) = match locale {
+                    Locale::English => ("Unmount after uploads finish", "Unmount now", "Cancel"),
+                    Locale::Chinese => ("上传完成后卸载", "立即卸载", "取消"),
+                };
+                let result = rfd::AsyncMessageDialog::new()
                     .set_title(APP_NAME)
                     .set_description(description)
-                    .set_buttons(rfd::MessageButtons::YesNo)
+                    .set_buttons(rfd::MessageButtons::YesNoCancelCustom(
+                        wait.into(),
+                        now.into(),
+                        cancel.into(),
+                    ))
                     .show()
-                    .await
+                    .await;
+                if result == rfd::MessageDialogResult::Custom(wait.into()) {
+                    UnmountChoice::Wait
+                } else if result == rfd::MessageDialogResult::Custom(now.into()) {
+                    UnmountChoice::Now
+                } else {
+                    UnmountChoice::Cancel
+                }
             },
-            move |result| Message::UnmountWaitDecision {
-                ids: result_ids.clone(),
-                result,
+            move |choice| Message::UnmountWaitDecision {
+                ids: ids.clone(),
+                choice,
             },
         )
     }
@@ -6677,30 +6874,40 @@ impl App {
     }
 
     fn open_mountpoint(&mut self, id: String) -> Task<Message> {
-        let state_file = self.paths.state_file(&id);
+        if self.busy.contains(&id) {
+            return Task::none();
+        }
+        let service = self.service.clone();
+        let request = begin_mount_read(&id, &mut self.next_status_read, &mut self.status_reads);
         let locale = self.locale();
         let display_name = operation_display_name(
             self.mount_targets.iter().find(|server| server.id == id),
             &id,
         );
-        self.status = locale.opening(&display_name);
+        self.status = self.program_log.info(locale.opening(&display_name));
+        let result_id = id.clone();
         Task::perform(
             async move {
-                tokio::task::spawn_blocking(move || {
-                    let state: MountState =
-                        read_json(&state_file).map_err(|error| error.to_string())?;
-                    open_path(&state.mountpoint, locale)
-                })
-                .await
-                .unwrap_or_else(|error| Err(error.to_string()))
+                tokio::task::spawn_blocking(move || open_observed_mount(&service, &id, locale))
+                    .await
+                    .unwrap_or_else(|error| (Err(error.to_string()), Err(error.to_string())))
             },
-            Message::OpenFinished,
+            {
+                move |(observation, result)| Message::OpenFinished {
+                    id: result_id.clone(),
+                    request,
+                    observation,
+                    result,
+                }
+            },
         )
     }
 
     fn open_log(&mut self, id: String) -> Task<Message> {
         let Some(server) = self.mount_targets.iter().find(|server| server.id == id) else {
-            self.status = self.locale().text(TextKey::ConnectionGone).into();
+            self.status = self
+                .program_log
+                .warning(self.locale().text(TextKey::ConnectionGone).into());
             return Task::none();
         };
         let display_name = server.display_name().to_owned();
@@ -6714,7 +6921,9 @@ impl App {
             loading: true,
             existed: false,
         });
-        self.status = self.locale().text(TextKey::LoadingLog).into();
+        self.status = self
+            .program_log
+            .info(self.locale().text(TextKey::LoadingLog).into());
         let load = load_log_task(id, path);
         if let Some(window) = self.log_window {
             Task::batch([load, window::gain_focus(window)])
@@ -6739,51 +6948,68 @@ impl App {
 
     fn view(&self, window: window::Id) -> Element<'_, Message> {
         if window == self.main_window {
-            let base = match self.screen {
-                Screen::Connections => self.main_view(),
-                Screen::TransferCenter => self.transfer_center_view(),
-                Screen::ConnectionEditor => container(self.connection_editor_view())
-                    .id(EDITOR_FOCUS_SCOPE)
-                    .width(Fill)
-                    .height(Fill)
-                    .into(),
-                Screen::Settings => container(self.settings_view())
-                    .id(EDITOR_FOCUS_SCOPE)
-                    .width(Fill)
-                    .height(Fill)
-                    .into(),
+            let base: Element<'_, Message> = if self.program_log.collapsed {
+                self.screen_view()
+            } else {
+                pane_grid(&self.program_log.panes, |_, is_log, _| {
+                    pane_grid::Content::new(if *is_log {
+                        self.program_log
+                            .view(self.locale())
+                            .map(Message::ProgramLog)
+                    } else {
+                        self.screen_view()
+                    })
+                })
+                .spacing(1)
+                .on_resize(8, |event| {
+                    Message::ProgramLog(program_log::Message::Resize(event))
+                })
+                .into()
             };
             if let Some(prompt) = self.host_key_prompts.front() {
                 let dialog = container(
                     column![
-                        text(&prompt.title).size(24),
-                        scrollable(text(&prompt.description).size(15)).height(Length::Fixed(330.0)),
+                        text(&prompt.title)
+                            .size(18)
+                            .font(ui::theme::font_semibold()),
+                        scrollable(text(&prompt.description).size(14)).height(Length::Fixed(310.0)),
                         row![
-                            button(text(&prompt.cancel)).on_press(Message::HostKeyDecision(false)),
-                            button(text(match self.locale() {
-                                Locale::English => "Copy details",
-                                Locale::Chinese => "复制详情",
-                            }))
+                            button(text(&prompt.cancel).size(13))
+                                .padding([6, 14])
+                                .style(ui::theme::button_secondary)
+                                .on_press(Message::HostKeyDecision(false)),
+                            button(
+                                text(match self.locale() {
+                                    Locale::English => "Copy details",
+                                    Locale::Chinese => "复制详情",
+                                })
+                                .size(13),
+                            )
+                            .padding([6, 12])
+                            .style(ui::theme::button_ghost)
                             .on_press(Message::CopyHostKeyDetails),
                             Space::new().width(Fill),
-                            button(text(&prompt.accept)).on_press(Message::HostKeyDecision(true)),
+                            button(text(&prompt.accept).size(13).font(ui::theme::font_medium()),)
+                                .padding([6, 16])
+                                .style(ui::theme::button_primary)
+                                .on_press(Message::HostKeyDecision(true)),
                         ]
-                        .spacing(10)
+                        .spacing(8)
                         .align_y(Center),
                     ]
-                    .spacing(18),
+                    .spacing(16),
                 )
                 .padding(24)
-                .max_width(700)
-                .style(container::rounded_box);
+                .max_width(640)
+                .style(ui::theme::modal_sheet);
                 stack![
                     base,
-                    iced::widget::opaque(container(dialog).center_x(Fill).center_y(Fill).style(
-                        |_| {
-                            container::Style::default()
-                                .background(Color::from_rgba(0.0, 0.0, 0.0, 0.45))
-                        }
-                    ))
+                    iced::widget::opaque(
+                        container(dialog)
+                            .center_x(Fill)
+                            .center_y(Fill)
+                            .style(ui::theme::modal_backdrop),
+                    )
                 ]
                 .into()
             } else {
@@ -6798,2042 +7024,50 @@ impl App {
         }
     }
 
-    fn main_view(&self) -> Element<'_, Message> {
-        let locale = self.locale();
-        let reordering = self.connection_list_mode == ConnectionListMode::Reorder;
-        let active_transfers = self
-            .mount_targets
-            .iter()
-            .filter(|server| {
-                self.mount_statuses.get(&server.id) == Some(&MountStatus::Mounted)
-                    && self
-                        .transfers
-                        .get(&server.id)
-                        .is_some_and(transfer_is_active)
-            })
-            .count();
-        let transfers_label = if active_transfers == 0 {
-            locale.text(TextKey::Transfers).into()
-        } else {
-            format!("{} ({active_transfers})", locale.text(TextKey::Transfers))
-        };
-        let toolbar = responsive(move |size| {
-            let actions = row![
-                button(locale.text(TextKey::Refresh))
-                    .on_press_maybe((!reordering).then_some(Message::Refresh)),
-                button(text(transfers_label.clone()))
-                    .on_press_maybe((!reordering).then_some(Message::OpenTransfers)),
-                button(locale.text(TextKey::AddConnection)).on_press_maybe(
-                    (!reordering && !self.connection_list_saving).then_some(Message::AddConnection),
-                ),
-                button(locale.text(TextKey::Settings)).on_press_maybe(
-                    (!reordering && !self.connection_list_saving).then_some(Message::OpenSettings),
-                ),
-            ]
-            .spacing(10);
-            if size.width < 760.0 {
-                column![text(APP_NAME).size(28), actions].spacing(10).into()
-            } else {
-                row![text(APP_NAME).size(28), Space::new().width(Fill), actions]
-                    .align_y(Center)
-                    .into()
+    fn screen_view(&self) -> Element<'_, Message> {
+        if let Some(view) = self
+            .directory_link
+            .view(self.locale(), self.is_dark_theme())
+        {
+            if self.directory_link.editor_login().is_some() {
+                return column![view.map(Message::DirectoryLink), self.navigation_view()].into();
             }
-        })
-        .height(Length::Shrink);
-
-        let selected_count = self.selected_connections.len();
-        let selected_any = selected_count > 0;
-        let visible_ids = visible_connections(
-            &self.servers,
-            &self.connection_search,
-            self.connection_tag_filter.as_deref(),
-            self.connection_sort,
-        )
-        .into_iter()
-        .map(|server| server.id.as_str())
-        .collect::<Vec<_>>();
-        let all_selected = !visible_ids.is_empty()
-            && visible_ids
-                .iter()
-                .all(|id| self.selected_connections.contains(*id));
-        let selected_can_delete = selected_any
-            && self
-                .selected_connections
-                .iter()
-                .all(|id| self.can_modify(id));
-        let mode_actions: Element<'_, Message> = match self.connection_list_mode {
-            ConnectionListMode::Browse => row![
-                button(match locale {
-                    Locale::English => "Batch actions",
-                    Locale::Chinese => "批量操作",
-                })
-                .on_press(Message::ConnectionListModeChanged(
-                    ConnectionListMode::Batch
-                )),
-                button(match locale {
-                    Locale::English => "Manage tags",
-                    Locale::Chinese => "标签管理",
-                })
-                .on_press(Message::ConnectionListModeChanged(ConnectionListMode::Tags)),
-            ]
-            .spacing(10)
-            .into(),
-            ConnectionListMode::Batch => responsive(move |size| {
-                let selection = row![
-                    checkbox(all_selected)
-                        .label(match locale {
-                            Locale::English => "Select all",
-                            Locale::Chinese => "全选",
-                        })
-                        .on_toggle(Message::BatchSelectAllChanged),
-                    text(match locale {
-                        Locale::English => format!("{selected_count} selected"),
-                        Locale::Chinese => format!("已选择 {selected_count} 个"),
-                    }),
-                    button(locale.text(TextKey::Mount)).on_press_maybe(
-                        (selected_any && !self.connection_list_saving)
-                            .then_some(Message::BatchMountSelected)
-                    ),
-                    button(locale.text(TextKey::Unmount)).on_press_maybe(
-                        (selected_any && !self.connection_list_saving)
-                            .then_some(Message::BatchUnmountSelected)
-                    ),
-                ]
-                .spacing(10)
-                .align_y(Center);
-                let completion = row![
-                    button(match locale {
-                        Locale::English => "Delete connections",
-                        Locale::Chinese => "删除连接",
-                    })
-                    .on_press_maybe(
-                        (selected_can_delete && !self.connection_list_saving)
-                            .then_some(Message::BatchDeleteSelected),
-                    ),
-                    button(match locale {
-                        Locale::English => "Done",
-                        Locale::Chinese => "完成",
-                    })
-                    .on_press_maybe((!self.connection_list_saving).then_some(
-                        Message::ConnectionListModeChanged(ConnectionListMode::Browse),
-                    )),
-                ]
-                .spacing(10)
-                .align_y(Center);
-                if size.width < 860.0 {
-                    column![selection, completion].spacing(10).into()
-                } else {
-                    row![selection, Space::new().width(Fill), completion]
-                        .spacing(10)
-                        .align_y(Center)
-                        .into()
-                }
-            })
-            .height(Length::Shrink)
-            .into(),
-            ConnectionListMode::Tags => responsive(move |size| {
-                let selection = row![
-                    checkbox(all_selected)
-                        .label(match locale {
-                            Locale::English => "Select all",
-                            Locale::Chinese => "全选",
-                        })
-                        .on_toggle(Message::BatchSelectAllChanged),
-                    text(match locale {
-                        Locale::English => format!("{selected_count} selected"),
-                        Locale::Chinese => format!("已选择 {selected_count} 个"),
-                    }),
-                ]
-                .spacing(10)
-                .align_y(Center);
-                let existing_tags = connection_tags(&self.servers);
-                let tagging = row![
-                    pick_list(
-                        existing_tags,
-                        self.batch_existing_tag.clone(),
-                        Message::BatchExistingTagChanged,
-                    )
-                    .placeholder(match locale {
-                        Locale::English => "Existing tag",
-                        Locale::Chinese => "选择已有标签",
-                    })
-                    .width(Length::Fixed(160.0)),
-                    text_input(
-                        match locale {
-                            Locale::English => "Or create a tag",
-                            Locale::Chinese => "或新建标签",
-                        },
-                        &self.batch_tag_input,
-                    )
-                    .on_input(Message::BatchTagInputChanged)
-                    .width(Length::Fixed(190.0)),
-                    button(match locale {
-                        Locale::English => "Add tag",
-                        Locale::Chinese => "添加标签",
-                    })
-                    .on_press_maybe(
-                        (selected_any
-                            && !self.connection_list_saving
-                            && (self.batch_existing_tag.is_some()
-                                || !self.batch_tag_input.trim().is_empty()))
-                        .then_some(Message::BatchAddTag),
-                    ),
-                ]
-                .spacing(8)
-                .align_y(Center);
-                let completion = button(match locale {
-                    Locale::English => "Done",
-                    Locale::Chinese => "完成",
-                })
-                .on_press_maybe((!self.connection_list_saving).then_some(
-                    Message::ConnectionListModeChanged(ConnectionListMode::Browse),
-                ));
-                if size.width < 760.0 {
-                    column![selection, tagging, completion].spacing(10).into()
-                } else {
-                    row![
-                        column![selection, tagging].spacing(8),
-                        Space::new().width(Fill),
-                        completion
-                    ]
-                    .spacing(10)
-                    .align_y(Center)
-                    .into()
-                }
-            })
-            .height(Length::Shrink)
-            .into(),
-            ConnectionListMode::Reorder => row![
-                text(match locale {
-                    Locale::English => "Adjust saved order",
-                    Locale::Chinese => "调整保存顺序",
-                }),
-                Space::new().width(Fill),
-                button(match locale {
-                    Locale::English => "Cancel",
-                    Locale::Chinese => "取消",
-                })
-                .on_press_maybe(
-                    (!self.connection_list_saving).then_some(Message::CancelConnectionOrder)
-                ),
-                button(match locale {
-                    Locale::English => "Save order",
-                    Locale::Chinese => "保存排序",
-                })
-                .on_press_maybe(
-                    (!self.connection_list_saving).then_some(Message::SaveConnectionOrder)
-                ),
-            ]
-            .spacing(10)
-            .align_y(Center)
-            .into(),
-        };
-
-        let mut sort_options = ConnectionSort::ALL
-            .into_iter()
-            .map(|value| {
-                locale.choice(
-                    ConnectionSortMenuAction::Sort(value),
-                    locale.connection_sort(value),
-                )
-            })
-            .collect::<Vec<_>>();
-        sort_options.push(locale.choice(
-            ConnectionSortMenuAction::AdjustSavedOrder,
-            match locale {
-                Locale::English => "⚙ Adjust saved order",
-                Locale::Chinese => "⚙ 调整保存顺序",
-            },
-        ));
-        let organization = responsive(move |size| {
-            let search: Element<'_, Message> =
-                if self.connection_list_mode == ConnectionListMode::Reorder {
-                    text(match locale {
-                        Locale::English => "All connections",
-                        Locale::Chinese => "全部连接",
-                    })
-                    .into()
-                } else {
-                    text_input(
-                        locale.text(TextKey::SearchConnections),
-                        &self.connection_search,
-                    )
-                    .on_input(Message::ConnectionSearchChanged)
-                    .width(Fill)
-                    .into()
-                };
-            let sort: Element<'_, Message> =
-                if self.connection_list_mode == ConnectionListMode::Reorder {
-                    container(text(locale.connection_sort(ConnectionSort::SavedOrder)))
-                        .width(Fill)
-                        .into()
-                } else {
-                    pick_list(
-                        sort_options.clone(),
-                        Some(locale.choice(
-                            ConnectionSortMenuAction::Sort(self.connection_sort),
-                            locale.connection_sort(self.connection_sort),
-                        )),
-                        |choice| Message::ConnectionSortMenuChanged(choice.value),
-                    )
-                    .placeholder(locale.text(TextKey::SortConnections))
-                    .width(Fill)
-                    .into()
-                };
-            if size.width < 620.0 {
-                column![search, container(sort).width(Fill)]
-                    .spacing(10)
-                    .into()
-            } else {
-                row![search, container(sort).width(Length::Fixed(230.0))]
-                    .spacing(10)
-                    .align_y(Center)
-                    .into()
-            }
-        })
-        .height(Length::Shrink);
-
-        let mut tag_controls = row![
-            button(match locale {
-                Locale::English => "All",
-                Locale::Chinese => "全部",
-            })
-            .style(if self.connection_tag_filter.is_none() {
-                button::secondary
-            } else {
-                button::text
-            })
-            .on_press(Message::ConnectionTagFilterChanged(None)),
-        ]
-        .spacing(8)
-        .align_y(Center);
-        for tag in connection_tags(&self.servers) {
-            if self.connection_list_mode == ConnectionListMode::Batch {
-                let tag_selected = self
-                    .servers
-                    .iter()
-                    .filter(|server| server.tags.iter().any(|candidate| candidate == &tag))
-                    .all(|server| self.selected_connections.contains(&server.id));
-                let select_tag = tag.clone();
-                tag_controls =
-                    tag_controls.push(checkbox(tag_selected).on_toggle(move |selected| {
-                        Message::BatchTagSelectionChanged(select_tag.clone(), selected)
-                    }));
-            }
-            let filter_tag = tag.clone();
-            let filter_selected = self.connection_tag_filter.as_deref() == Some(tag.as_str());
-            tag_controls = tag_controls.push(
-                button(text(tag.clone()).size(12))
-                    .style(if filter_selected {
-                        button::secondary
-                    } else {
-                        button::text
-                    })
-                    .on_press(Message::ConnectionTagFilterChanged(Some(filter_tag))),
-            );
-            if self.connection_list_mode == ConnectionListMode::Tags {
-                tag_controls = tag_controls.push(
-                    button(text("×").size(12))
-                        .padding([2, 6])
-                        .style(button::secondary)
-                        .on_press_maybe(
-                            (!self.connection_list_saving)
-                                .then_some(Message::RemoveTagEverywhere(tag.clone())),
-                        ),
-                );
-            }
+            return view.map(Message::DirectoryLink);
         }
-        let tags: Element<'_, Message> = if reordering {
-            Space::new().height(Length::Shrink).into()
-        } else {
-            scrollable(tag_controls)
-                .direction(iced::widget::scrollable::Direction::Horizontal(
-                    iced::widget::scrollable::Scrollbar::new(),
-                ))
-                .height(Length::Shrink)
-                .into()
-        };
-
-        let mut connections = column![].spacing(8);
-        if self.servers.is_empty() {
-            connections = connections.push(
-                container(
-                    column![
-                        text(locale.text(TextKey::NoSavedConnections)).size(20),
-                        text(match locale {
-                            Locale::English =>
-                                "Create a connection to mount your first remote folder.",
-                            Locale::Chinese => "新建连接以挂载第一个远程目录。",
-                        })
-                        .size(14),
-                        button(locale.text(TextKey::AddConnection)).on_press_maybe(
-                            (!reordering && !self.connection_list_saving)
-                                .then_some(Message::AddConnection),
-                        ),
-                    ]
-                    .spacing(12)
-                    .align_x(Center),
-                )
-                .padding(28)
-                .width(Fill)
-                .center_x(Fill),
-            );
-        } else {
-            let visible = visible_connections(
-                &self.servers,
-                &self.connection_search,
-                self.connection_tag_filter.as_deref(),
-                self.connection_sort,
-            );
-            if visible.is_empty() {
-                connections = connections.push(
-                    container(text(locale.text(TextKey::NoMatchingConnections)).size(16))
-                        .padding(24)
-                        .width(Fill)
-                        .center_x(Fill),
-                );
-            }
-            for server in visible {
-                connections = connections.push(connection_card(
-                    server,
-                    ConnectionCardState {
-                        status: if server.mounts.is_empty() {
-                            self.mount_statuses
-                                .get(&server.id)
-                                .copied()
-                                .unwrap_or(MountStatus::Unmounted)
-                        } else {
-                            let statuses: Vec<_> = self
-                                .mount_targets
-                                .iter()
-                                .filter(|s| s.connection_id() == server.id)
-                                .map(|s| {
-                                    self.mount_statuses
-                                        .get(&s.id)
-                                        .copied()
-                                        .unwrap_or(MountStatus::Unmounted)
-                                })
-                                .collect();
-                            if statuses.contains(&MountStatus::Starting) {
-                                MountStatus::Starting
-                            } else if statuses.contains(&MountStatus::Mounted) {
-                                MountStatus::Mounted
-                            } else {
-                                MountStatus::Unmounted
-                            }
-                        },
-                        busy: self.busy.contains(&server.id),
-                        transfer: self.transfers.get(&server.id),
-                        transfer_unavailable: self.transfer_errors.contains_key(&server.id),
-                        capacity: self.capacities.get(&server.id),
-                        capacity_checking: self.capacity_refreshing
-                            && !self.capacities.contains_key(&server.id)
-                            && !self.capacity_errors.contains(&server.id),
-                        can_modify: self.can_modify(&server.id),
-                        confirming_remove: self.pending_delete.as_deref() == Some(&server.id),
-                        waiting_unmount: self.pending_unmount_after_sync.contains(&server.id),
-                        operation_error: self.operation_errors.get(&server.id),
-                        has_interactive_terminal: self
-                            .interactive_terminals
-                            .contains_key(&server.id),
-                        auto_mount_at_login: (self.settings.startup_all
-                            || server.auto_mount_at_login)
-                            && server.connection_method != ConnectionMethod::Interactive,
-                        login_startup_available: server.connection_method
-                            != ConnectionMethod::Interactive,
-                        list_mode: self.connection_list_mode,
-                        selected: self.selected_connections.contains(&server.id),
-                        can_move_up: can_move_connection(&self.servers, &server.id, -1),
-                        can_move_down: can_move_connection(&self.servers, &server.id, 1),
-                        connection_list_saving: self.connection_list_saving,
-                    },
-                    locale,
-                    (!server.mounts.is_empty()).then(|| self.mount_mappings_view(server)),
-                ));
-            }
-        }
-
-        container(
-            column![
-                toolbar,
-                mode_actions,
-                organization,
-                tags,
-                scrollable(connections).height(Fill),
-                row![text(&self.status), Space::new().width(Fill), text(VERSION)],
-            ]
-            .spacing(14),
-        )
-        .padding(18)
-        .width(Fill)
-        .height(Fill)
-        .into()
+        self.navigation_view()
     }
 
-    fn mount_mappings_view<'a>(&'a self, server: &'a ServerConfig) -> Element<'a, Message> {
-        let locale = self.locale();
-        let targets: Vec<_> = self
-            .mount_targets
-            .iter()
-            .filter(|s| s.connection_id() == server.id)
-            .collect();
-        let mounted = targets
-            .iter()
-            .filter(|s| self.mount_statuses.get(&s.id) == Some(&MountStatus::Mounted))
-            .count();
-        let label = match locale {
-            Locale::English => format!("Mount points ({mounted}/{})", targets.len()),
-            Locale::Chinese => format!("挂载点（已挂载 {mounted}/{}）", targets.len()),
-        };
-        let mut content = column![
-            row![
-                text(label),
-                Space::new().width(Fill),
-                button(locale.text(TextKey::MountAll)).on_press_maybe(
-                    targets
-                        .iter()
-                        .any(|s| self.mapping_can_modify(&s.id))
-                        .then_some(Message::MountConnection(
-                            server.id.clone(),
-                            MountOperation::Mount
-                        ))
-                ),
-                button(locale.text(TextKey::UnmountAll)).on_press_maybe((mounted > 0).then_some(
-                    Message::MountConnection(server.id.clone(), MountOperation::Unmount)
-                )),
-            ]
-            .spacing(8)
-            .align_y(Center)
-        ]
-        .spacing(10);
-        for target in targets {
-            let id = &target.id;
-            let status = self
-                .mount_statuses
-                .get(id)
-                .copied()
-                .unwrap_or(MountStatus::Unmounted);
-            let busy = self.busy.contains(id);
-            let waiting = self.pending_unmount_after_sync.contains(id);
-            let mut details = column![
-                text(format!(
-                    "{} → {}",
-                    if target.remote_path.is_empty() {
-                        "~"
-                    } else {
-                        &target.remote_path
-                    },
-                    display_mountpoint(target, locale)
-                ))
-                .size(15),
-                text(status_label(locale, status)).size(12),
-            ]
-            .spacing(5)
-            .width(Fill);
-            if status == MountStatus::Mounted {
-                details = details.push(capacity_progress_view(
-                    self.capacities.get(id),
-                    self.capacity_refreshing && !self.capacity_errors.contains(id),
-                    locale,
-                ));
-                if let Some(inode) = self.capacities.get(id).and_then(|c| c.inode.as_ref()) {
-                    details = details.push(inode_progress_view(inode, locale));
-                }
-                if let Some(transfer) = self.transfers.get(id).filter(|t| transfer_is_active(t)) {
-                    details = details.push(text(transfer_label(locale, transfer)).size(12));
-                }
-                if self.transfer_errors.contains_key(id) {
-                    details =
-                        details.push(text(locale.text(TextKey::TransferStateUnavailable)).size(12));
-                }
-            }
-            if let Some(error) = self.operation_errors.get(id) {
-                details = details.push(
-                    text(mount_error_summary(locale, &error.cause))
-                        .size(12)
-                        .style(text::danger),
-                );
-            }
-            let operation = if waiting {
-                Message::CancelPendingUnmount(id.clone())
-            } else {
-                Message::Mount(id.clone())
-            };
-            let operation_label = if waiting {
-                match locale {
-                    Locale::English => "Cancel pending unmount",
-                    Locale::Chinese => "取消等待卸载",
-                }
-            } else if status == MountStatus::Mounted {
-                locale.text(TextKey::Unmount)
-            } else {
-                locale.text(TextKey::Mount)
-            };
-            content = content.push(
-                container(
-                    row![
-                        details,
-                        button(operation_label).on_press_maybe((!busy).then_some(operation)),
-                        button(locale.text(TextKey::Open)).on_press_maybe(
-                            (status == MountStatus::Mounted && !busy)
-                                .then_some(Message::Open(id.clone()))
-                        ),
-                        button(locale.text(TextKey::Logs))
-                            .on_press(Message::OpenOperationLog(id.clone())),
-                    ]
-                    .spacing(8)
-                    .align_y(Center),
-                )
-                .padding([8, 12]),
-            );
+    fn navigation_view(&self) -> Element<'_, Message> {
+        match self.navigation.current() {
+            Screen::Connections => self.main_view(),
+            Screen::TransferCenter => self.transfer_center_view(),
+            Screen::ConnectionEditor => container(self.connection_editor_view())
+                .id(EDITOR_FOCUS_SCOPE)
+                .width(Fill)
+                .height(Fill)
+                .into(),
+            Screen::Settings => container(self.settings_view())
+                .id(EDITOR_FOCUS_SCOPE)
+                .width(Fill)
+                .height(Fill)
+                .into(),
         }
-        content.into()
+    }
+
+    fn main_view(&self) -> Element<'_, Message> {
+        ui::connections::view(self)
     }
 
     fn transfer_center_view(&self) -> Element<'_, Message> {
-        let locale = self.locale();
-        let mounted: Vec<_> = self
-            .mount_targets
-            .iter()
-            .filter(|server| self.mount_statuses.get(&server.id) == Some(&MountStatus::Mounted))
-            .collect();
-        let has_mounted_connections = !mounted.is_empty();
-        let unavailable_connections = mounted
-            .iter()
-            .filter(|server| self.transfer_errors.contains_key(&server.id))
-            .count();
-        let totals = transfer_totals(mounted.iter().map(|server| {
-            if self.transfer_errors.contains_key(&server.id) {
-                None
-            } else {
-                self.transfers.get(&server.id)
-            }
-        }));
-        let summary = if mounted.is_empty() {
-            locale.text(TextKey::NoMountedConnections).into()
-        } else if totals.out_of_space {
-            match locale {
-                Locale::English => "A local VFS cache is out of space".into(),
-                Locale::Chinese => "本地 VFS 缓存空间不足".into(),
-            }
-        } else if totals.errors > 0 {
-            match locale {
-                Locale::English => format!(
-                    "{} upload error(s) across {} mounted connection(s)",
-                    totals.errors,
-                    mounted.len()
-                ),
-                Locale::Chinese => format!(
-                    "{} 个上传错误，涉及 {} 个已挂载连接",
-                    totals.errors,
-                    mounted.len()
-                ),
-            }
-        } else if unavailable_connections > 0 && totals.pending_files > 0 {
-            match locale {
-                Locale::English => format!(
-                    "{} file(s) pending; transfer state unavailable for {} connection(s)",
-                    totals.pending_files, unavailable_connections
-                ),
-                Locale::Chinese => format!(
-                    "{} 个文件待传；{} 个连接的传输状态不可用",
-                    totals.pending_files, unavailable_connections
-                ),
-            }
-        } else if unavailable_connections > 0 {
-            match locale {
-                Locale::English => format!(
-                    "Transfer state unavailable for {} mounted connection(s)",
-                    unavailable_connections
-                ),
-                Locale::Chinese => {
-                    format!("{} 个已挂载连接的传输状态不可用", unavailable_connections)
-                }
-            }
-        } else if totals.pending_files > 0 && totals.progress_available {
-            match locale {
-                Locale::English => format!(
-                    "{} file(s) pending - {} of {} uploaded",
-                    totals.pending_files,
-                    format_bytes(totals.transferred_bytes),
-                    format_bytes(totals.total_bytes)
-                ),
-                Locale::Chinese => format!(
-                    "{} 个文件待传 - 已上传 {} / {}",
-                    totals.pending_files,
-                    format_bytes(totals.transferred_bytes),
-                    format_bytes(totals.total_bytes)
-                ),
-            }
-        } else if totals.pending_files > 0 {
-            match locale {
-                Locale::English => format!(
-                    "{} file(s) pending - exact overall progress unavailable",
-                    totals.pending_files
-                ),
-                Locale::Chinese => {
-                    format!("{} 个文件待传 - 暂无精确总体进度", totals.pending_files)
-                }
-            }
-        } else if totals.unknown_connections > unavailable_connections {
-            match locale {
-                Locale::English => format!(
-                    "Checking {} mounted connection(s)",
-                    totals.unknown_connections - unavailable_connections
-                ),
-                Locale::Chinese => format!(
-                    "正在检查 {} 个已挂载连接",
-                    totals.unknown_connections - unavailable_connections
-                ),
-            }
-        } else {
-            locale.text(TextKey::AllCloudSynced).into()
-        };
-        let refresh_help = match locale {
-            Locale::English => {
-                "Transfer status refreshes automatically every second. Use this button to refresh immediately."
-            }
-            Locale::Chinese => "传输状态每秒自动刷新；此按钮用于立即刷新。",
-        };
-        let refresh_button = tooltip(
-            button(locale.text(TextKey::RefreshNow)).on_press(Message::TransferTick),
-            text(refresh_help).size(12),
-            tooltip::Position::FollowCursor,
-        )
-        .style(container::rounded_box);
-        let header = row![
-            text(locale.text(TextKey::TransferCenter)).size(28),
-            Space::new().width(Fill),
-            refresh_button,
-            button(locale.text(TextKey::Back)).on_press(Message::CloseTransfers),
-        ]
-        .spacing(10)
-        .align_y(Center);
-
-        let mut overview = column![text(summary).size(18)].spacing(8);
-        if totals.pending_files > 0 || totals.errors > 0 || totals.out_of_space {
-            overview = overview
-                .push(progress_bar(0.0..=100.0, totals.percentage as f32))
-                .push(text(if totals.progress_available {
-                match locale {
-                    Locale::English => format!(
-                        "{} uploading, {} queued, {} error(s)",
-                        totals.uploading, totals.queued, totals.errors
-                    ),
-                    Locale::Chinese => format!(
-                        "上传中 {}，排队 {}，错误 {}",
-                        totals.uploading, totals.queued, totals.errors
-                    ),
-                }
-            } else {
-                match locale {
-                    Locale::English => format!(
-                        "{} uploading, {} queued, {} error(s) - overall percentage unavailable",
-                        totals.uploading, totals.queued, totals.errors
-                    ),
-                    Locale::Chinese => format!(
-                        "上传中 {}，排队 {}，错误 {} - 暂无总体百分比",
-                        totals.uploading, totals.queued, totals.errors
-                    ),
-                }
-                })
-                .size(13));
-        }
-
-        let mut connections = column![].spacing(10);
-        for server in mounted {
-            connections = connections.push(transfer_connection_view(
-                server,
-                self.transfers.get(&server.id),
-                self.transfer_errors.get(&server.id),
-                locale,
-            ));
-        }
-        if !has_mounted_connections {
-            connections = connections.push(
-                container(text(locale.text(TextKey::MountConnectionForTransfers)).size(16))
-                    .padding(28)
-                    .width(Fill)
-                    .center_x(Fill),
-            );
-        }
-
-        container(
-            column![
-                header,
-                overview,
-                scrollable(connections).height(Fill),
-                row![text(&self.status), Space::new().width(Fill), text(VERSION)],
-            ]
-            .spacing(16),
-        )
-        .padding(18)
-        .width(Fill)
-        .height(Fill)
-        .into()
+        ui::transfers::center_view(self)
     }
 
     fn connection_editor_view(&self) -> Element<'_, Message> {
-        let locale = self.locale();
-        let Some(draft) = &self.connection_draft else {
-            return container(text(locale.text(TextKey::ConnectionEditorUnavailable))).into();
-        };
-        let title = if draft.source == ConnectionSource::SshConfigBatch {
-            locale.text(TextKey::ImportSshConfig)
-        } else if draft.editing_id.is_some() {
-            locale.text(TextKey::EditConnection)
-        } else {
-            locale.text(TextKey::AddConnection)
-        };
-        let locked = draft
-            .editing_id
-            .as_deref()
-            .is_some_and(|id| !self.can_modify(id));
-        let controls = ConnectionEditorControls { locale, locked };
-        let requirements = draft.requirements();
-        let mountpoint_allows_save = !draft.primary_mount
-            || draft
-                .editing_id
-                .as_ref()
-                .is_some_and(|id| !self.mapping_can_modify(id))
-            || mountpoint_choice(&draft.mountpoint) != "custom"
-            || self.mountpoint_preflight.allows_save();
-        let header = row![
-            text(title).size(28),
-            Space::new().width(Fill),
-            button(locale.text(TextKey::Cancel))
-                .on_press_maybe((!self.editor_saving).then_some(Message::CancelEditor)),
-            button(if self.editor_saving {
-                locale.text(TextKey::Saving)
-            } else if draft.source == ConnectionSource::SshConfigBatch {
-                locale.text(TextKey::Import)
-            } else {
-                locale.text(TextKey::Save)
-            })
-            .on_press_maybe(
-                (!self.editor_saving && !self.sai_setup.in_progress() && mountpoint_allows_save)
-                    .then_some(Message::SaveConnection),
-            ),
-        ]
-        .spacing(10)
-        .align_y(Center);
-
-        if self.editor_saving {
-            return saving_editor_shell(header, &self.status, locale);
-        }
-
-        let source_options = localized_choices(
-            ConnectionSource::ALL.into_iter().filter(|source| {
-                draft.editing_id.is_none() || *source != ConnectionSource::SshConfigBatch
-            }),
-            locale,
-            Locale::connection_source,
-        );
-        let source = labeled_control(
-            locale.text(TextKey::Source),
-            pick_list(
-                source_options,
-                Some(locale.choice(draft.source, locale.connection_source(draft.source))),
-                |source| Message::ConnectionSourceChanged(source.value),
-            )
-            .style(move |theme, status| connection_pick_list_style(theme, status, locked))
-            .width(Fill),
-        );
-        let mut ssh_config_controls = column![].spacing(12);
-        if matches!(
-            draft.source,
-            ConnectionSource::SshConfig | ConnectionSource::SshConfigBatch
-        ) {
-            ssh_config_controls = ssh_config_controls.push(
-                row![
-                    controls.input(
-                        if draft.batch_import_source == BatchImportSource::SshMountMateConfig {
-                            match locale {
-                                Locale::English => "SSH MountMate config file",
-                                Locale::Chinese => "SSH MountMate 配置文件",
-                            }
-                        } else {
-                            locale.text(TextKey::SshConfigFile)
-                        },
-                        &draft.ssh_config_path,
-                        ConnectionField::SshConfigPath,
-                        requirements.ssh_config_path,
-                    ),
-                    button(locale.text(TextKey::Browse)).on_press_maybe((!locked).then_some(
-                        if draft.source == ConnectionSource::SshConfigBatch {
-                            Message::BrowseBatchImport
-                        } else {
-                            Message::BrowseSshConfig
-                        }
-                    )),
-                    button(if self.ssh_import_loading {
-                        locale.text(TextKey::Loading)
-                    } else {
-                        locale.text(TextKey::Load)
-                    })
-                    .on_press_maybe(
-                        (!locked && !self.ssh_import_loading && !self.editor_saving)
-                            .then_some(Message::LoadSshConfig),
-                    ),
-                ]
-                .spacing(12)
-                .align_y(Center),
-            );
-        }
-        if draft.source == ConnectionSource::SshConfigBatch {
-            let import_source = labeled_control(
-                match locale {
-                    Locale::English => "Import from",
-                    Locale::Chinese => "导入来源",
-                },
-                pick_list(
-                    localized_choices(BatchImportSource::ALL, locale, Locale::batch_import_source),
-                    Some(locale.choice(
-                        draft.batch_import_source,
-                        locale.batch_import_source(draft.batch_import_source),
-                    )),
-                    |source| Message::BatchImportSourceChanged(source.value),
-                )
-                .width(Fill),
-            );
-            let mut items = column![].spacing(8);
-            if let Some(plan) = &self.ssh_import_plan {
-                for (index, item) in plan.items.iter().enumerate() {
-                    let allowed_values = if item.status == ImportStatus::New {
-                        vec![ImportAction::Import, ImportAction::Ignore]
-                    } else if item.can_overwrite {
-                        vec![ImportAction::Ignore, ImportAction::Overwrite]
-                    } else {
-                        vec![ImportAction::Ignore]
-                    };
-                    let action = self
-                        .ssh_import_actions
-                        .get(index)
-                        .copied()
-                        .unwrap_or(ImportAction::Ignore);
-                    let allowed = localized_choices(allowed_values, locale, Locale::import_action);
-                    let selected_action = locale.choice(action, locale.import_action(action));
-                    let reason = localized_import_reason(
-                        locale,
-                        item.status,
-                        item.overwrite_protected,
-                        &item.reason,
-                    );
-                    let target = item
-                        .server
-                        .as_ref()
-                        .map(|server| format!("{}@{}:{}", server.user, server.host, server.port))
-                        .unwrap_or_else(|| reason.clone());
-                    let mut details = column![
-                        text(
-                            item.server
-                                .as_ref()
-                                .map_or(item.host_alias.as_str(), |server| server.display_name())
-                        )
-                        .size(17),
-                        text(target).size(13),
-                        text(locale.import_status(item.status)).size(12),
-                    ]
-                    .spacing(3)
-                    .width(Fill);
-                    if let Some(server) = &item.server {
-                        for target in server.mount_targets() {
-                            details = details.push(
-                                text(format!(
-                                    "{} → {}",
-                                    if target.remote_path.is_empty() {
-                                        "~"
-                                    } else {
-                                        &target.remote_path
-                                    },
-                                    display_mountpoint(&target, locale)
-                                ))
-                                .size(12),
-                            );
-                        }
-                    }
-                    if !reason.is_empty() {
-                        details = details.push(text(reason).size(12));
-                    }
-                    items = items.push(
-                        container(
-                            row![
-                                details,
-                                pick_list(allowed, Some(selected_action), move |action| {
-                                    Message::SshImportActionChanged(index, action.value)
-                                })
-                                .width(Length::Fixed(150.0)),
-                            ]
-                            .spacing(12)
-                            .align_y(Center),
-                        )
-                        .padding(12)
-                        .width(Fill)
-                        .style(container::rounded_box),
-                    );
-                }
-            }
-            let content = column![source, import_source, ssh_config_controls, items]
-                .spacing(16)
-                .max_width(900);
-            return editor_shell(header, scrollable(controls.freeze(content)), &self.status);
-        }
-        if draft.source == ConnectionSource::SshConfig {
-            let hosts: Vec<_> = self
-                .ssh_import_plan
-                .as_ref()
-                .into_iter()
-                .flat_map(|plan| &plan.items)
-                .filter_map(|item| item.server.as_ref())
-                .map(|server| server.host_alias.clone())
-                .collect();
-            if !hosts.is_empty() {
-                ssh_config_controls = ssh_config_controls.push(labeled_control(
-                    locale.text(TextKey::SshHost),
-                    pick_list(
-                        hosts,
-                        Some(draft.host_alias.clone()),
-                        Message::SshHostSelected,
-                    )
-                    .style(move |theme, status| connection_pick_list_style(theme, status, locked))
-                    .width(Fill),
-                ));
-            }
-        }
-        let source_locked = draft.source == ConnectionSource::SshConfig;
-        if draft.source == ConnectionSource::SaiCluster && self.sai_setup.in_progress() {
-            let content = controls.freeze(
-                column![source, self.sai_setup.view(locale).map(Message::SaiSetup)]
-                    .spacing(16)
-                    .max_width(900),
-            );
-            return editor_shell(header, scrollable(content), &self.status);
-        }
-        let mounted_controls = controls;
-        let locked = locked || source_locked;
-        let controls = ConnectionEditorControls { locale, locked };
-        let identity = row![
-            mounted_controls.input(
-                locale.text(TextKey::Name),
-                &draft.name,
-                ConnectionField::Name,
-                requirements.name
-            ),
-            controls.input(
-                locale.text(TextKey::SshHostAlias),
-                &draft.host_alias,
-                ConnectionField::HostAlias,
-                requirements.host_alias
-            ),
-        ]
-        .spacing(12);
-        let target = row![
-            controls.input(
-                locale.text(TextKey::IpHost),
-                &draft.host,
-                ConnectionField::Host,
-                requirements.host
-            ),
-            controls.input(
-                locale.text(TextKey::User),
-                &draft.user,
-                ConnectionField::User,
-                requirements.user
-            ),
-            controls
-                .input(
-                    locale.text(TextKey::Port),
-                    &draft.port,
-                    ConnectionField::Port,
-                    requirements.port
-                )
-                .width(Length::Fixed(150.0)),
-        ]
-        .spacing(12);
-        let authentication: Element<'_, Message> =
-            if draft.connection_method != ConnectionMethod::Native && !source_locked {
-                let label = if draft.connection_method == ConnectionMethod::Interactive {
-                    interactive_auth_help(locale)
-                } else {
-                    locale.text(TextKey::ManagedByOpenSsh)
-                };
-                container(text(label)).padding(10).width(Fill).into()
-            } else {
-                pick_list(
-                    localized_choices(AuthMethod::ALL, locale, Locale::auth_method),
-                    Some(locale.choice(draft.auth, locale.auth_method(draft.auth))),
-                    |auth| Message::ConnectionAuthChanged(auth.value),
-                )
-                .style(move |theme, status| connection_pick_list_style(theme, status, locked))
-                .width(Fill)
-                .into()
-            };
-        let authentication = if source_locked {
-            let label = match locale {
-                Locale::English => "From SSH config",
-                Locale::Chinese => "由 SSH 配置决定",
-            };
-            pick_list(vec![label], Some(label), |_| {
-                Message::ConnectionAuthChanged(AuthMethod::Key)
-            })
-            .style(move |theme, status| connection_pick_list_style(theme, status, true))
-            .width(Fill)
-            .into()
-        } else {
-            authentication
-        };
-        let transport_choice = column![
-            pick_list(
-                localized_choices(ConnectionMethod::ALL, locale, Locale::connection_method),
-                Some(locale.choice(
-                    draft.connection_method,
-                    locale.connection_method(draft.connection_method),
-                )),
-                |method| Message::ConnectionMethodChanged(method.value),
-            )
-            .style(move |theme, status| {
-                connection_pick_list_style(theme, status, mounted_controls.locked)
-            })
-            .width(Fill)
-        ]
-        .spacing(5);
-        let transport = row![
-            labeled_control_with_help(
-                locale.text(TextKey::Transport),
-                transport_choice,
-                transport_help(locale),
-            ),
-            labeled_control(
-                locale.text(TextKey::Authentication),
-                freeze_ssh_config_fields(authentication, locale, source_locked),
-            ),
-        ]
-        .spacing(12);
-
-        if source_locked {
-            ssh_config_controls = ssh_config_controls.push(text(match locale {
-                Locale::English => "Address and authentication fields come from SSH config; the connection method can be changed here. Edit the source file and reload to update its fields.",
-                Locale::Chinese => "地址和认证信息来自 SSH 配置，连接方式可在此切换；如需修改配置字段，请编辑源文件后重新读取。",
-            }).size(13));
-        }
-
-        let mut auth_fields = column![].spacing(12);
-        if draft.connection_method == ConnectionMethod::Native || source_locked {
-            match draft.auth {
-                AuthMethod::Password => {
-                    auth_fields = auth_fields.push(controls.secret(
-                        locale.text(TextKey::Password),
-                        locale.text(if requirements.password {
-                            TextKey::PasswordRequired
-                        } else {
-                            TextKey::Optional
-                        }),
-                        &draft.password,
-                        draft.preserved_secret_state(CredentialKind::Password),
-                        CredentialKind::Password,
-                        requirements.password,
-                    ));
-                }
-                AuthMethod::Key => {
-                    auth_fields = auth_fields.push(
-                        row![
-                            controls.file(
-                                locale.text(TextKey::PrivateKeyFile),
-                                &draft.key_file,
-                                ConnectionField::KeyFile,
-                                Message::BrowsePrivateKey,
-                                locale.text(TextKey::Browse),
-                                requirements.key_file,
-                            ),
-                            controls.secret(
-                                locale.text(TextKey::KeyPassphrase),
-                                locale.text(TextKey::Optional),
-                                &draft.key_passphrase,
-                                draft.preserved_secret_state(CredentialKind::KeyPassphrase),
-                                CredentialKind::KeyPassphrase,
-                                false,
-                            ),
-                        ]
-                        .spacing(12),
-                    );
-                }
-            }
-        } else if draft.connection_method == ConnectionMethod::Openssh {
-            auth_fields = auth_fields
-                .push(controls.file(
-                    locale.text(TextKey::PrivateKeyFile),
-                    &draft.key_file,
-                    ConnectionField::KeyFile,
-                    Message::BrowsePrivateKey,
-                    locale.text(TextKey::Browse),
-                    requirements.key_file,
-                ))
-                .push(text(locale.text(TextKey::OpenSshKeyHelp)).size(13));
-        }
-        let mut managed_fields = column![].spacing(10);
-        if matches!(
-            draft.source,
-            ConnectionSource::Manual | ConnectionSource::SaiCluster
-        ) {
-            managed_fields = managed_fields.push(
-                checkbox(draft.ssh_config_managed)
-                    .label(locale.text(TextKey::WriteManagedProfile))
-                    .on_toggle_maybe((!locked).then_some(Message::ManagedSshChanged)),
-            );
-            if draft.ssh_config_managed
-                && draft.connection_method == ConnectionMethod::Native
-                && draft.auth == AuthMethod::Key
-            {
-                managed_fields = managed_fields.push(
-                    checkbox(draft.copy_key_to_ssh_dir)
-                        .label(locale.text(TextKey::CopyPrivateKey))
-                        .on_toggle_maybe((!locked).then_some(Message::CopyKeyChanged)),
-                );
-            }
-        }
-        let path_locked = draft
-            .editing_id
-            .as_ref()
-            .is_some_and(|id| !self.mapping_can_modify(id));
-        let remote_path = remote_path_control(
-            &draft.remote_path,
-            locale,
-            path_locked,
-            "connection-remote-path".into(),
-            Message::RemoteBaseChanged,
-            Message::RemoteSuffixChanged,
-        );
-        let primary_choice = mountpoint_choice(&draft.mountpoint);
-        let custom_mountpoint = primary_choice == "custom";
-        let mut mountpoint = column![
-            row![
-                connection_field_label(locale.text(TextKey::Mountpoint), custom_mountpoint),
-                settings_help(mountpoint_help(locale)),
-            ]
-            .spacing(5),
-            pick_list(
-                mountpoint_options(locale, &self.windows_drive_letters, &draft.mountpoint),
-                Some(mountpoint_option_label(&primary_choice, locale)),
-                move |label| Message::MountpointChoiceChanged(mountpoint_option_value(
-                    &label, locale
-                )),
-            )
-            .style(move |theme, status| connection_pick_list_style(theme, status, path_locked))
-            .width(Fill),
-        ]
-        .spacing(5)
-        .width(Fill);
-        if custom_mountpoint {
-            let custom_value = if draft.mountpoint == CUSTOM_MOUNTPOINT_PENDING {
-                &self.connection_custom_mountpoint
-            } else {
-                &draft.mountpoint
-            };
-            mountpoint = mountpoint.push(
-                row![
-                    text_input(locale.text(TextKey::Mountpoint), custom_value,)
-                        .id("connection-mountpoint")
-                        .on_input_maybe((!path_locked).then_some(Message::CustomMountpointChanged))
-                        .width(Fill),
-                    button(locale.text(TextKey::Browse))
-                        .on_press_maybe((!path_locked).then_some(Message::BrowseMountpoint)),
-                ]
-                .spacing(8),
-            );
-            let preflight_text = match &self.mountpoint_preflight {
-                MountpointPreflight::Checking(_) => Some(
-                    match locale {
-                        Locale::English => "Checking mountpoint availability...",
-                        Locale::Chinese => "正在检查挂载点可用性……",
-                    }
-                    .to_owned(),
-                ),
-                MountpointPreflight::Valid(_) => Some(
-                    match locale {
-                        Locale::English => "Mountpoint is available",
-                        Locale::Chinese => "挂载点可用",
-                    }
-                    .to_owned(),
-                ),
-                MountpointPreflight::Invalid { error, .. } => Some(match locale {
-                    Locale::English => format!("Mountpoint unavailable: {error}"),
-                    Locale::Chinese => format!("挂载点不可用：{error}"),
-                }),
-                MountpointPreflight::NotRequired => None,
-            };
-            if let Some(message) = preflight_text {
-                mountpoint = mountpoint.push(text(message).size(13));
-            }
-        }
-        let primary_controls = ConnectionEditorControls {
-            locale,
-            locked: path_locked,
-        };
-        let mut paths = column![
-            text(match locale {
-                Locale::English => "Mount points",
-                Locale::Chinese => "挂载点",
-            })
-            .size(20)
-        ]
-        .spacing(12);
-        if draft.primary_mount {
-            paths = paths.push(
-                primary_controls.freeze(
-                    row![
-                        remote_path,
-                        mountpoint,
-                        button(locale.text(TextKey::Remove)).on_press_maybe(
-                            (!path_locked && !draft.mounts.is_empty())
-                                .then_some(Message::RemovePrimaryMapping)
-                        )
-                    ]
-                    .spacing(12),
-                ),
-            );
-        }
-        for (index, mapping) in draft.mounts.iter().enumerate() {
-            let frozen = draft.editing_id.as_ref().is_some_and(|id| {
-                !self.mapping_can_modify(&format!("{}--mount-{}", id, mapping.id))
-            });
-            let controls = ConnectionEditorControls {
-                locale,
-                locked: frozen,
-            };
-            let choice = mountpoint_choice(&mapping.mountpoint);
-            let local = column![
-                text(locale.text(TextKey::Mountpoint)).size(13),
-                pick_list(
-                    mountpoint_options(locale, &self.windows_drive_letters, &mapping.mountpoint),
-                    Some(mountpoint_option_label(&choice, locale)),
-                    move |value| Message::MappingLocalChoice(
-                        index,
-                        mountpoint_option_value(&value, locale)
-                    )
-                )
-                .style(move |theme, status| connection_pick_list_style(theme, status, frozen))
-                .width(Fill),
-            ]
-            .spacing(5)
-            .width(Fill);
-            let local = if choice == "custom" {
-                local.push(
-                    row![
-                        text_input(
-                            locale.text(TextKey::Mountpoint),
-                            if mapping.mountpoint == CUSTOM_MOUNTPOINT_PENDING {
-                                ""
-                            } else {
-                                &mapping.mountpoint
-                            }
-                        )
-                        .on_input_maybe(
-                            (!frozen)
-                                .then_some(move |value| Message::MappingLocalChanged(index, value))
-                        )
-                        .width(Fill),
-                        button(locale.text(TextKey::Browse))
-                            .on_press_maybe((!frozen).then_some(Message::MappingBrowse(index))),
-                    ]
-                    .spacing(8),
-                )
-            } else {
-                local
-            };
-            let remote = remote_path_control(
-                &mapping.remote_path,
-                locale,
-                frozen,
-                format!("mapping-{}-remote-path", mapping.id),
-                move |base| Message::MappingRemoteBaseChanged(index, base),
-                move |suffix| Message::MappingRemoteSuffixChanged(index, suffix),
-            );
-            paths = paths.push(
-                controls.freeze(
-                    row![
-                        remote,
-                        local,
-                        button(locale.text(TextKey::Remove)).on_press_maybe(
-                            (!frozen && (draft.primary_mount || draft.mounts.len() > 1))
-                                .then_some(Message::RemoveMountMapping(index))
-                        )
-                    ]
-                    .spacing(12),
-                ),
-            );
-        }
-        paths = paths.push(
-            button(match locale {
-                Locale::English => "+ Add mount point",
-                Locale::Chinese => "+ 添加挂载点",
-            })
-            .on_press_maybe(
-                (draft.mounts.len() + usize::from(draft.primary_mount) < 64)
-                    .then_some(Message::AddMountMapping),
-            ),
-        );
-
-        let startup_control: Element<'_, Message> =
-            if draft.connection_method == ConnectionMethod::Interactive {
-                container(text(match locale {
-                    Locale::English => "Unavailable for interactive SSH",
-                    Locale::Chinese => "交互式 SSH 不支持开机自动挂载",
-                }))
-                .padding(10)
-                .width(Fill)
-                .into()
-            } else {
-                toggler(draft.auto_mount_at_login)
-                    .label(match locale {
-                        Locale::English => "Mount at login",
-                        Locale::Chinese => "登录时自动挂载",
-                    })
-                    .on_toggle_maybe((!locked).then_some(Message::ConnectionStartupChanged))
-                    .into()
-            };
-        let organization = row![
-            labeled_control(
-                match locale {
-                    Locale::English => "Tags",
-                    Locale::Chinese => "标签",
-                },
-                text_input(
-                    match locale {
-                        Locale::English => "Comma-separated tags",
-                        Locale::Chinese => "用逗号分隔多个标签",
-                    },
-                    &self.connection_tags_input,
-                )
-                .id("connection-tags")
-                .on_input_maybe((!locked).then_some(Message::ConnectionTagsChanged))
-                .width(Fill),
-            ),
-            labeled_control(
-                match locale {
-                    Locale::English => "Login startup",
-                    Locale::Chinese => "登录自启",
-                },
-                startup_control,
-            ),
-        ]
-        .spacing(12);
-        // Only fields owned by the SSH file are frozen by its source. The
-        // transport selector remains editable until a mount makes the whole
-        // shared connection read-only via mounted_controls below.
-        let details = column![
-            freeze_ssh_config_fields(target, locale, source_locked),
-            transport,
-            freeze_ssh_config_fields(
-                column![auth_fields, managed_fields, organization].spacing(16),
-                locale,
-                source_locked,
-            ),
-        ]
-        .spacing(16);
-        let mut common = column![source, ssh_config_controls].spacing(16);
-        if draft.source == ConnectionSource::SaiCluster {
-            common = common.push(self.sai_setup.view(locale).map(Message::SaiSetup));
-        }
-        let common = mounted_controls.freeze(common.push(identity).push(details));
-        let content = column![common, paths].spacing(16).max_width(900);
-        editor_shell(header, scrollable(content), &self.status)
+        ui::editor::view(self)
     }
 
     fn settings_view(&self) -> Element<'_, Message> {
-        let locale = self.locale();
-        let Some(draft) = &self.settings_draft else {
-            return container(text(locale.text(TextKey::SettingsUnavailable))).into();
-        };
-        let header = row![
-            text(locale.text(TextKey::Settings)).size(28),
-            Space::new().width(Fill),
-            button(locale.text(TextKey::Cancel))
-                .on_press_maybe((!self.editor_saving).then_some(Message::CancelEditor)),
-            button(if self.editor_saving {
-                locale.text(TextKey::Saving)
-            } else {
-                locale.text(TextKey::Save)
-            })
-            .on_press_maybe((!self.editor_saving).then_some(Message::SaveSettings)),
-        ]
-        .spacing(10)
-        .align_y(Center);
-        if self.editor_saving {
-            return saving_editor_shell(header, &self.status, locale);
-        }
-        let cache_profile = row![
-            settings_folder_input(
-                locale.text(TextKey::CacheRoot),
-                &draft.cache_root,
-                SettingsField::CacheRoot,
-                Message::BrowseCacheRoot,
-                locale.text(TextKey::Browse),
-            ),
-            column![
-                row![
-                    text(locale.text(TextKey::VfsCacheMode)).size(14),
-                    settings_help(vfs_cache_mode_help(locale)),
-                ]
-                .spacing(5),
-                pick_list(
-                    localized_choices(CacheMode::ALL, locale, Locale::cache_mode),
-                    Some(locale.choice(draft.cache_mode, locale.cache_mode(draft.cache_mode),)),
-                    |mode| Message::CacheModeChanged(mode.value)
-                )
-                .width(Fill),
-            ]
-            .spacing(5),
-        ]
-        .spacing(12);
-        let mount_backend = if mount_backend_settings_visible(std::env::consts::OS) {
-            column![
-                text(match locale {
-                    Locale::English => "Mount method",
-                    Locale::Chinese => "挂载方式",
-                })
-                .size(20),
-                pick_list(
-                    localized_choices(MountBackend::ALL, locale, Locale::mount_backend),
-                    Some(locale.choice(
-                        draft.mount_backend,
-                        locale.mount_backend(draft.mount_backend),
-                    )),
-                    |backend| Message::MountBackendChanged(backend.value)
-                )
-                .width(Fill),
-                text(mount_backend_help(locale)).size(14),
-            ]
-            .spacing(8)
-            .max_width(640)
-        } else {
-            column![]
-        };
-        let credential_storage = column![
-            text(match locale {
-                Locale::English => "Credential storage",
-                Locale::Chinese => "凭据存储",
-            })
-            .size(20),
-            pick_list(
-                localized_choices(CredentialStorage::ALL, locale, Locale::credential_storage,),
-                Some(locale.choice(
-                    draft.credential_storage,
-                    locale.credential_storage(draft.credential_storage),
-                )),
-                |storage| Message::CredentialStorageChanged(storage.value)
-            )
-            .width(Fill),
-            text(credential_storage_help(locale)).size(14),
-        ]
-        .spacing(8)
-        .max_width(640);
-        let mut accent_control = column![
-            pick_list(
-                localized_choices(AccentColor::ALL, locale, Locale::accent_color),
-                Some(locale.choice(draft.accent_color, locale.accent_color(draft.accent_color))),
-                |accent| Message::AccentColorChanged(accent.value),
-            )
-            .width(Fill),
-        ]
-        .spacing(8);
-        if draft.accent_color == AccentColor::Custom {
-            accent_control = accent_control.push(
-                text_input("#RRGGBB", &draft.custom_accent_color)
-                    .id("settings-custom-accent")
-                    .on_input(Message::CustomAccentColorChanged)
-                    .width(Fill),
-            );
-        }
-        let appearance = column![
-            text(match locale {
-                Locale::English => "Appearance",
-                Locale::Chinese => "外观",
-            })
-            .size(20),
-            row![
-                labeled_control(
-                    match locale {
-                        Locale::English => "Theme",
-                        Locale::Chinese => "主题",
-                    },
-                    pick_list(
-                        localized_choices(
-                            AppearanceMode::ALL,
-                            locale,
-                            Locale::appearance_mode,
-                        ),
-                        Some(locale.choice(
-                            draft.appearance_mode,
-                            locale.appearance_mode(draft.appearance_mode),
-                        )),
-                        |mode| Message::AppearanceModeChanged(mode.value),
-                    )
-                    .width(Fill),
-                ),
-                labeled_control(
-                    match locale {
-                        Locale::English => "Accent",
-                        Locale::Chinese => "强调色",
-                    },
-                    accent_control,
-                ),
-                labeled_control(
-                    match locale {
-                        Locale::English => "Text size",
-                        Locale::Chinese => "字号",
-                    },
-                    pick_list(
-                        localized_choices(FontScale::ALL, locale, Locale::font_scale),
-                        Some(locale.choice(draft.font_scale, locale.font_scale(draft.font_scale))),
-                        |font_scale| Message::FontScaleChanged(font_scale.value),
-                    )
-                    .width(Fill),
-                ),
-            ]
-            .spacing(12),
-            text(match locale {
-                Locale::English => {
-                    "Theme, accent, and text size preview immediately; Save makes them persistent. Follow system is detected when the app starts."
-                }
-                Locale::Chinese => {
-                    "主题、强调色和字号会立即预览，保存后持久生效；跟随系统会在应用启动时检测。"
-                }
-            })
-            .size(14),
-        ]
-        .spacing(8)
-        .max_width(640);
-        let cache_limits = row![
-            setting_picker(
-                SettingKind::MaxSize,
-                locale.text(TextKey::MaximumSize),
-                &draft.max_size,
-                locale,
-            ),
-            setting_picker(
-                SettingKind::MaxAge,
-                locale.text(TextKey::MaximumAge),
-                &draft.max_age,
-                locale,
-            ),
-            setting_picker(
-                SettingKind::MinFreeSpace,
-                locale.text(TextKey::MinimumFreeSpace),
-                &draft.min_free_space,
-                locale,
-            ),
-        ]
-        .spacing(12);
-        let cache_timing = row![
-            setting_picker(
-                SettingKind::WriteBack,
-                locale.text(TextKey::WriteBackDelay),
-                &draft.write_back,
-                locale,
-            ),
-            setting_picker(
-                SettingKind::DirCacheTime,
-                locale.text(TextKey::DirectoryCacheTime),
-                &draft.dir_cache_time,
-                locale,
-            ),
-            setting_picker(
-                SettingKind::BufferSize,
-                locale.text(TextKey::BufferSize),
-                &draft.buffer_size,
-                locale,
-            ),
-            setting_picker(
-                SettingKind::Transfers,
-                locale.text(TextKey::UploadConcurrency),
-                &draft.upload_transfers,
-                locale,
-            ),
-        ]
-        .spacing(12);
-        let mut connection_preferences = column![
-            text(match locale {
-                Locale::English => "Connection management",
-                Locale::Chinese => "连接管理",
-            })
-            .size(20),
-            text(match locale {
-                Locale::English => {
-                    "Tags and batch actions are managed from the connection list. Login startup preferences stay available here when expanded."
-                }
-                Locale::Chinese => {
-                    "标签与批量操作在连接列表中管理；登录自启偏好可按需展开。"
-                }
-            })
-            .size(14),
-            row![
-                button(match (locale, draft.connection_preferences_expanded) {
-                    (Locale::English, false) => "Show login preferences",
-                    (Locale::English, true) => "Hide login preferences",
-                    (Locale::Chinese, false) => "展开登录自启设置",
-                    (Locale::Chinese, true) => "收起登录自启设置",
-                })
-                .on_press(Message::ToggleSettingsConnectionPreferences),
-                button(match locale {
-                    Locale::English => "Open batch management",
-                    Locale::Chinese => "打开批量管理",
-                })
-                .on_press_maybe((!self.editor_saving).then_some(Message::OpenBatchManagement)),
-            ]
-            .spacing(10),
-        ]
-        .spacing(8);
-        if draft.connection_preferences_expanded {
-            for preference in &draft.connection_preferences {
-                let startup_id = preference.id.clone();
-                let startup: Element<'_, Message> = if preference.startup_available {
-                    toggler(preference.auto_mount_at_login)
-                        .label(match locale {
-                            Locale::English => "Mount at login",
-                            Locale::Chinese => "登录时挂载",
-                        })
-                        .on_toggle(move |value| {
-                            Message::SettingsConnectionStartupChanged(startup_id.clone(), value)
-                        })
-                        .into()
-                } else {
-                    text(match locale {
-                        Locale::English => "Interactive SSH: unavailable",
-                        Locale::Chinese => "交互式 SSH：不可用",
-                    })
-                    .size(13)
-                    .into()
-                };
-                let tags = if preference.tags.is_empty() {
-                    match locale {
-                        Locale::English => "No tags".to_owned(),
-                        Locale::Chinese => "无标签".to_owned(),
-                    }
-                } else {
-                    preference.tags.join(", ")
-                };
-                connection_preferences = connection_preferences.push(
-                    container(
-                        row![
-                            column![text(&preference.name).size(14), text(tags).size(12)]
-                                .spacing(3)
-                                .width(Fill),
-                            container(startup).width(Length::Fixed(210.0)),
-                        ]
-                        .spacing(12)
-                        .align_y(Center),
-                    )
-                    .padding(10)
-                    .width(Fill)
-                    .style(container::rounded_box),
-                );
-            }
-        }
-        let behavior = column![
-            row![
-                toggler(draft.auto_show_transfers)
-                    .label(locale.text(TextKey::ShowTransferPopup))
-                    .on_toggle(Message::AutoTransfersChanged),
-                settings_help(auto_transfer_help(locale)),
-            ]
-            .spacing(5)
-            .align_y(Center),
-            toggler(draft.auto_check_updates)
-                .label(locale.text(TextKey::CheckUpdatesAutomatically))
-                .on_toggle(Message::AutoUpdatesChanged),
-            labeled_control(
-                locale.text(TextKey::Language),
-                pick_list(
-                    localized_choices(Language::ALL, locale, Locale::language),
-                    Some(locale.choice(draft.language, locale.language(draft.language))),
-                    |language| Message::LanguageChanged(language.value)
-                )
-                .width(Fill),
-            ),
-        ]
-        .spacing(14)
-        .max_width(440);
-        let tray_capability = self
-            .tray_error
-            .as_ref()
-            .map(|error| text(locale.tray_unavailable(error)).size(14));
-        let file_manager = if file_manager_settings_visible(std::env::consts::OS) {
-            column![
-                text(locale.text(TextKey::FileManagerIntegration)).size(20),
-                text(locale.text(TextKey::FileManagerIntegrationHelp)).size(14),
-                row![
-                    button(locale.text(TextKey::RegisterFileManagerMenu))
-                        .on_press(Message::RegisterFileManagerMenu),
-                    button(locale.text(TextKey::RemoveFileManagerMenu))
-                        .on_press(Message::UnregisterFileManagerMenu),
-                ]
-                .spacing(10),
-            ]
-            .spacing(8)
-        } else {
-            column![]
-        };
-        let logs = container(
-            row![
-                column![
-                    text(locale.text(TextKey::Logs)).size(20),
-                    text(locale.text(TextKey::LogsHelp)).size(14),
-                ]
-                .spacing(4)
-                .width(Fill),
-                button(locale.text(TextKey::ViewLog)).on_press(Message::OpenLogChooser),
-            ]
-            .spacing(12)
-            .align_y(Center),
-        )
-        .max_width(640);
-        let mut dependency_section = column![
-            text(match locale {
-                Locale::English => "Mount dependencies",
-                Locale::Chinese => "挂载依赖",
-            })
-            .size(20)
-        ]
-        .spacing(6)
-        .max_width(640);
-        if cfg!(windows) {
-            dependency_section = dependency_section.push(
-                text(format!(
-                    "{}\n{}\nWinFsp {}",
-                    winfsp::ATTRIBUTION,
-                    winfsp::PROJECT_URL,
-                    winfsp::VERSION
-                ))
-                .size(12),
-            );
-        }
-        if self.dependency_checking {
-            dependency_section = dependency_section.push(text(match locale {
-                Locale::English => "Checking dependencies...",
-                Locale::Chinese => "正在检查依赖...",
-            }));
-        } else if let Some(dependencies) = &self.dependency_status {
-            let available = |value: bool| match (locale, value) {
-                (Locale::English, true) => "Available",
-                (Locale::English, false) => "Missing",
-                (Locale::Chinese, true) => "已就绪",
-                (Locale::Chinese, false) => "缺失",
-            };
-            dependency_section = dependency_section
-                .push(text(format!(
-                    "rclone: {}",
-                    available(dependencies.rclone.is_some())
-                )))
-                .push(text(format!(
-                    "{}: {}",
-                    dependencies.mount_dependency,
-                    available(dependencies.mount_dependency_installed)
-                )))
-                .push(text(format!(
-                    "OpenSSH: {}",
-                    available(dependencies.openssh.is_some())
-                )));
-            if cfg!(windows) {
-                dependency_section = dependency_section.push(text(format!(
-                    "Plink (optional interactive sharing): {}",
-                    available(dependencies.plink.is_some())
-                )));
-            }
-        }
-        dependency_section = dependency_section.push(
-            button(match locale {
-                Locale::English => "Check again",
-                Locale::Chinese => "重新检查",
-            })
-            .on_press_maybe((!self.dependency_checking).then_some(Message::CheckDependencies)),
-        );
-        let update_title = match locale {
-            Locale::English => "Software updates",
-            Locale::Chinese => "软件更新",
-        };
-        let current_version = match locale {
-            Locale::English => format!("Current version: {VERSION}"),
-            Locale::Chinese => format!("当前版本：{VERSION}"),
-        };
-        let mut update_section =
-            column![text(update_title).size(20), text(current_version).size(14)]
-                .spacing(8)
-                .max_width(640);
-        if self.update_checking {
-            update_section = update_section.push(text(match locale {
-                Locale::English => "Checking for updates...",
-                Locale::Chinese => "正在检查更新...",
-            }));
-        } else if let Some(info) = &self.update_info {
-            update_section = update_section.push(text(match locale {
-                Locale::English => format!("{} is available", info.latest_version),
-                Locale::Chinese => format!("可更新至 {}", info.latest_version),
-            }));
-            if info.asset.is_none() {
-                update_section = update_section.push(text(info.trust_error.as_ref().map_or_else(
-                    || match locale {
-                        Locale::English => {
-                            "A verified package is not available for this platform".into()
-                        }
-                        Locale::Chinese => "当前平台暂无已验证的安装包".into(),
-                    },
-                    |error| automatic_install_blocked_message(locale, error),
-                )));
-            }
-        }
-        if self.update_downloading {
-            let progress = self
-                .update_progress
-                .lock()
-                .map(|progress| *progress)
-                .unwrap_or_default();
-            let percentage = if progress.total == 0 {
-                0.0
-            } else {
-                progress.received as f32 * 100.0 / progress.total as f32
-            };
-            update_section = update_section
-                .push(progress_bar(0.0..=100.0, percentage.clamp(0.0, 100.0)))
-                .push(text(match locale {
-                    Locale::English => format!(
-                        "Downloaded {} of {}",
-                        format_bytes(progress.received),
-                        if progress.total == 0 {
-                            "unknown".into()
-                        } else {
-                            format_bytes(progress.total)
-                        }
-                    ),
-                    Locale::Chinese => format!(
-                        "已下载 {} / {}",
-                        format_bytes(progress.received),
-                        if progress.total == 0 {
-                            "未知大小".into()
-                        } else {
-                            format_bytes(progress.total)
-                        }
-                    ),
-                }));
-        }
-        if let Some(error) = &self.update_error {
-            update_section = update_section.push(text(error).size(13));
-        }
-        let check_label = match locale {
-            Locale::English => "Check now",
-            Locale::Chinese => "立即检查",
-        };
-        let install_label = match locale {
-            Locale::English => "Download and install",
-            Locale::Chinese => "下载并安装",
-        };
-        let check = button(check_label).on_press_maybe(
-            (!self.update_checking && !self.update_downloading).then_some(Message::CheckForUpdates),
-        );
-        let install = button(install_label).on_press_maybe(
-            self.update_info
-                .as_ref()
-                .is_some_and(|info| info.asset.is_some())
-                .then_some(Message::DownloadUpdate)
-                .filter(|_| !self.update_downloading && !self.update_cleanup_pending),
-        );
-        update_section = update_section.push(row![check, install].spacing(10))
-            .push(text(match locale {
-                Locale::English => "Update downloads, extracted copies and unused helpers are cleaned automatically after updates and at startup.",
-                Locale::Chinese => "更新完成后及启动时，会自动清理更新包、解压副本和不再使用的更新助手。",
-            }).size(13));
-        let maintenance = column![
-            text(match locale {Locale::English => "Connections and application data", Locale::Chinese => "连接配置与应用数据"}).size(20),
-            text(match locale {Locale::English => "Export connection details as JSON. Passwords and private key contents are not included. Import previews each connection; automatic mounts stay off until enabled.", Locale::Chinese => "将连接信息导出为 JSON，不包含密码和私钥内容。导入时可逐条预览，自动挂载需重新启用。"}).size(13),
-            row![button(match locale {Locale::English => "Export connections", Locale::Chinese => "导出连接配置"}).on_press(Message::ExportConnections),
-                button(match locale {Locale::English => "Import connections", Locale::Chinese => "导入连接配置"}).on_press(Message::ImportConnections)].spacing(10),
-        ].spacing(8).max_width(640);
-        let content = column![
-            mount_backend,
-            credential_storage,
-            appearance,
-            cache_profile,
-            cache_limits,
-            cache_timing,
-            connection_preferences,
-            behavior,
-            logs,
-            dependency_section,
-            update_section,
-            maintenance,
-            tray_capability,
-            file_manager
-        ]
-        .spacing(18)
-        .max_width(900);
-        let base = editor_shell(header, scrollable(content), &self.status);
-        if let Some(custom) = &self.custom_setting {
-            let units = custom_units(custom.kind)
-                .iter()
-                .map(|unit| (*unit).to_owned())
-                .collect::<Vec<_>>();
-            let title = match locale {
-                Locale::English => "Custom setting",
-                Locale::Chinese => "自定义设置",
-            };
-            let mut custom_value = row![
-                text_input(
-                    if custom.raw_value.is_some() {
-                        "value"
-                    } else {
-                        "0"
-                    },
-                    &custom.digits,
-                )
-                .on_input(Message::CustomSettingDigitsChanged)
-                .id("custom-setting-value")
-                .width(Length::Fixed(180.0))
-            ]
-            .spacing(10);
-            if !units.is_empty() && custom.raw_value.is_none() {
-                custom_value = custom_value.push(
-                    pick_list(
-                        units,
-                        Some(custom.unit.clone()),
-                        Message::CustomSettingUnitChanged,
-                    )
-                    .width(Length::Fixed(120.0)),
-                );
-            }
-            let mut dialog_content = column![text(title).size(22), custom_value].spacing(14);
-            if custom.raw_value.is_none() {
-                dialog_content = dialog_content.push(
-                    text(match locale {
-                        Locale::English => "Enter a non-negative whole number (digits 0–9).",
-                        Locale::Chinese => "请输入非负整数（仅含数字 0–9）。",
-                    })
-                    .size(12),
-                );
-            }
-            let dialog = container(
-                dialog_content.push(
-                    row![
-                        button(locale.text(TextKey::Cancel)).on_press(Message::CancelCustomSetting),
-                        button(locale.text(TextKey::Save)).on_press(Message::SaveCustomSetting),
-                    ]
-                    .spacing(10),
-                ),
-            )
-            .padding(20)
-            .id(CUSTOM_SETTING_FOCUS_SCOPE)
-            .width(Length::Fixed(380.0))
-            .style(container::rounded_box);
-            stack![
-                base,
-                container(dialog)
-                    .width(Fill)
-                    .height(Fill)
-                    .center_x(Fill)
-                    .center_y(Fill),
-            ]
-            .into()
-        } else {
-            base
-        }
+        ui::settings::view(self)
     }
 
     fn log_viewer_view(&self) -> Element<'_, Message> {
@@ -8857,7 +7091,17 @@ impl App {
             Locale::English => "Select a mount log",
             Locale::Chinese => "选择挂载日志",
         })
-        .width(Length::Fixed(260.0));
+        .style(|t, s| ui::theme::pick_list_style(t, s, false))
+        .width(Length::Fixed(240.0));
+        let close_btn = button(ui::svg_icons::icon(
+            ui::svg_icons::Icon::Close,
+            15.0,
+            ui::svg_icons::IconTone::Secondary,
+        ))
+        .padding([6, 7])
+        .style(ui::theme::button_ghost)
+        .on_press(Message::CloseLog);
+
         let Some(log_view) = &self.log_view else {
             let guidance = match locale {
                 Locale::English => {
@@ -8865,44 +7109,89 @@ impl App {
                 }
                 Locale::Chinese => "请从上方选择器选择一个连接以查看其挂载日志。",
             };
-            return editor_shell(
-                row![
-                    text(locale.text(TextKey::Logs)).size(28),
-                    Space::new().width(Fill),
-                    selector,
-                    button("x").on_press(Message::CloseLog),
-                ]
-                .spacing(10)
-                .align_y(Center),
-                container(text(guidance).size(18))
-                    .center_x(Fill)
-                    .center_y(Fill),
-                &self.status,
+            let header = ui::components::top_bar(
+                text(locale.text(TextKey::Logs))
+                    .size(16)
+                    .font(ui::theme::font_semibold()),
+                row![selector, close_btn].spacing(8).align_y(Center),
             );
+            return container(
+                column![
+                    header,
+                    container(text(guidance).size(14).style(ui::theme::text_secondary))
+                        .center_x(Fill)
+                        .center_y(Fill)
+                        .width(Fill)
+                        .height(Fill),
+                ]
+                .width(Fill)
+                .height(Fill),
+            )
+            .width(Fill)
+            .height(Fill)
+            .style(ui::theme::canvas)
+            .into();
         };
-        let header = row![
-            text(format!(
-                "{} — {}",
-                locale.text(TextKey::Logs),
-                log_view.display_name
-            ))
-            .size(28),
-            Space::new().width(Fill),
-            selector,
-            button(locale.text(TextKey::Refresh))
+
+        let header = ui::components::top_bar(
+            row![
+                ui::svg_icons::icon(
+                    ui::svg_icons::Icon::Document,
+                    16.0,
+                    ui::svg_icons::IconTone::Secondary,
+                ),
+                text(format!(
+                    "{} · {}",
+                    locale.text(TextKey::Logs),
+                    log_view.display_name
+                ))
+                .size(15)
+                .font(ui::theme::font_semibold()),
+            ]
+            .spacing(8)
+            .align_y(Center),
+            row![
+                selector,
+                button(ui::svg_icons::icon(
+                    ui::svg_icons::Icon::Refresh,
+                    15.0,
+                    if log_view.loading {
+                        ui::svg_icons::IconTone::Disabled
+                    } else {
+                        ui::svg_icons::IconTone::Secondary
+                    },
+                ))
+                .padding([6, 7])
+                .style(ui::theme::button_ghost)
                 .on_press_maybe((!log_view.loading).then_some(Message::ReloadLog)),
-            button(locale.text(TextKey::CopyLog))
-                .on_press_maybe((!log_view.content.is_empty()).then_some(Message::CopyLog)),
-            button("x").on_press(Message::CloseLog),
+                button(text(locale.text(TextKey::CopyLog)).size(12))
+                    .padding([6, 12])
+                    .style(ui::theme::button_secondary)
+                    .on_press_maybe((!log_view.content.is_empty()).then_some(Message::CopyLog)),
+                close_btn,
+            ]
+            .spacing(8)
+            .align_y(Center),
+        );
+        let mut details = column![
+            text(log_view.path.display().to_string())
+                .size(12)
+                .style(ui::theme::text_secondary),
         ]
-        .spacing(10)
-        .align_y(Center);
-        let mut details = column![text(log_view.path.display().to_string()).size(13)].spacing(6);
+        .spacing(4);
         if log_view.loading {
-            details = details.push(text(locale.text(TextKey::LoadingLog)));
+            details = details.push(
+                text(locale.text(TextKey::LoadingLog))
+                    .size(12)
+                    .style(ui::theme::text_secondary),
+            );
         }
         if log_view.truncated {
-            details = details.push(text(locale.text(TextKey::LogTruncated)).size(13));
+            details = details.push(
+                text(locale.text(TextKey::LogTruncated))
+                    .size(12)
+                    .style(ui::theme::text_muted),
+            );
         }
         if !log_view.loading && !log_view.existed {
             details = details.push(
@@ -8916,16 +7205,21 @@ impl App {
                         log_view.path.display()
                     ),
                 })
-                .size(13),
+                .size(12)
+                .style(ui::theme::text_secondary),
             );
         }
         let log_content: Element<'_, Message> = if log_view.content.is_empty() {
-            container(text(locale.text(TextKey::NoLogContent)).size(13))
-                .padding(12)
-                .width(Fill)
-                .height(Fill)
-                .style(container::rounded_box)
-                .into()
+            container(
+                text(locale.text(TextKey::NoLogContent))
+                    .size(13)
+                    .style(ui::theme::text_secondary),
+            )
+            .padding(16)
+            .width(Fill)
+            .height(Fill)
+            .style(ui::theme::card)
+            .into()
         } else {
             text_editor(&log_view.content)
                 .on_action(Message::LogAction)
@@ -8933,42 +7227,79 @@ impl App {
                 .height(Fill)
                 .into()
         };
-        let content = column![details, log_content].spacing(10).height(Fill);
-        editor_shell(header, content, &self.status)
+        container(
+            column![
+                header,
+                container(column![details, log_content].spacing(10).height(Fill))
+                    .padding([14, 20])
+                    .width(Fill)
+                    .height(Fill),
+            ]
+            .width(Fill)
+            .height(Fill),
+        )
+        .width(Fill)
+        .height(Fill)
+        .style(ui::theme::canvas)
+        .into()
     }
 
     fn interactive_terminal_view(&self) -> Element<'_, Message> {
         let locale = self.locale();
         let Some(server_id) = self.terminal_server_id.as_deref() else {
             return container(text(locale.text(TextKey::InteractiveTerminalFailed)))
+                .padding(20)
                 .width(Fill)
                 .height(Fill)
+                .style(ui::theme::canvas)
                 .into();
         };
         if let Some(error) = interactive_terminal_error(&self.terminal_error, server_id) {
             let can_restart_or_end = self.session_can_end(server_id);
-            return column![
-                text(locale.text(TextKey::InteractiveTerminal)).size(24),
-                text(locale.text(TextKey::InteractiveTerminalHelp)).size(13),
-                text(error),
-                row![
-                    button(locale.text(TextKey::RetryTerminal))
-                        .on_press_maybe(can_restart_or_end.then_some(Message::RetryTerminal)),
-                    button(locale.text(TextKey::HideTerminal)).on_press(Message::HideTerminal),
-                    button(locale.text(TextKey::EndInteractiveSession)).on_press_maybe(
-                        can_restart_or_end.then_some(Message::EndInteractiveSession)
-                    ),
+            return container(
+                column![
+                    text(locale.text(TextKey::InteractiveTerminal))
+                        .size(18)
+                        .font(ui::theme::font_semibold()),
+                    text(locale.text(TextKey::InteractiveTerminalHelp))
+                        .size(13)
+                        .style(ui::theme::text_secondary),
+                    container(text(error).size(13).style(ui::theme::text_danger))
+                        .padding([10, 14])
+                        .width(Fill)
+                        .style(ui::theme::error_callout),
+                    row![
+                        button(locale.text(TextKey::RetryTerminal))
+                            .padding([6, 14])
+                            .style(ui::theme::button_primary)
+                            .on_press_maybe(can_restart_or_end.then_some(Message::RetryTerminal)),
+                        button(locale.text(TextKey::HideTerminal))
+                            .padding([6, 14])
+                            .style(ui::theme::button_secondary)
+                            .on_press(Message::HideTerminal),
+                        button(locale.text(TextKey::EndInteractiveSession))
+                            .padding([6, 14])
+                            .style(ui::theme::button_destructive)
+                            .on_press_maybe(
+                                can_restart_or_end.then_some(Message::EndInteractiveSession),
+                            ),
+                    ]
+                    .spacing(8),
                 ]
-                .spacing(10),
-            ]
-            .spacing(10)
-            .padding(14)
+                .spacing(12),
+            )
+            .padding(20)
+            .width(Fill)
+            .height(Fill)
+            .style(ui::theme::canvas)
             .into();
         }
         let Some(session) = self.interactive_terminals.get(server_id) else {
             return container(text(locale.text(TextKey::InteractiveTerminalFailed)))
+                .padding(20)
                 .width(Fill)
                 .height(Fill)
+                .style(ui::theme::canvas)
                 .into();
         };
         let lifecycle = match session.lifecycle {
@@ -8984,267 +7315,50 @@ impl App {
         let terminal = keyed_column([(session.generation, terminal)]).height(Fill);
         let can_restart_or_end = self.session_can_end(server_id);
         let controls = row![
-            text(lifecycle),
+            text(lifecycle).size(13).style(ui::theme::text_secondary),
             Space::new().width(Fill),
-            button(locale.text(TextKey::RetryTerminal)).on_press_maybe(
-                (session.lifecycle != InteractiveTerminalLifecycle::Starting && can_restart_or_end)
-                    .then_some(Message::RetryTerminal),
-            ),
-            button(locale.text(TextKey::HideTerminal)).on_press(Message::HideTerminal),
+            button(locale.text(TextKey::RetryTerminal))
+                .padding([5, 11])
+                .style(ui::theme::button_secondary)
+                .on_press_maybe(
+                    (session.lifecycle != InteractiveTerminalLifecycle::Starting
+                        && can_restart_or_end)
+                        .then_some(Message::RetryTerminal),
+                ),
+            button(locale.text(TextKey::HideTerminal))
+                .padding([5, 11])
+                .style(ui::theme::button_ghost)
+                .on_press(Message::HideTerminal),
             button(locale.text(TextKey::EndInteractiveSession))
+                .padding([5, 11])
+                .style(ui::theme::button_destructive)
                 .on_press_maybe(can_restart_or_end.then_some(Message::EndInteractiveSession)),
         ]
-        .spacing(10)
+        .spacing(8)
         .align_y(Center);
-        column![
-            text(locale.text(TextKey::InteractiveTerminal)).size(24),
-            text(locale.text(TextKey::InteractiveTerminalHelp)).size(13),
-            controls,
-            terminal,
-        ]
-        .spacing(10)
-        .padding(14)
+        container(
+            column![
+                text(locale.text(TextKey::InteractiveTerminal))
+                    .size(16)
+                    .font(ui::theme::font_semibold()),
+                text(locale.text(TextKey::InteractiveTerminalHelp))
+                    .size(12)
+                    .style(ui::theme::text_secondary),
+                controls,
+                terminal,
+            ]
+            .spacing(10),
+        )
+        .padding(16)
+        .width(Fill)
+        .height(Fill)
+        .style(ui::theme::canvas)
         .into()
     }
 
     fn transfer_popup_view(&self, window: window::Id) -> Element<'_, Message> {
-        let locale = self.locale();
-        if self.transfer_popup != Some(window) {
-            return container(text(locale.text(TextKey::TransferCompleted)))
-                .padding(16)
-                .width(Fill)
-                .height(Fill)
-                .into();
-        }
-        let active: Vec<_> = self
-            .mount_targets
-            .iter()
-            .filter(|server| {
-                self.mount_statuses.get(&server.id) == Some(&MountStatus::Mounted)
-                    && self
-                        .transfers
-                        .get(&server.id)
-                        .is_some_and(transfer_is_active)
-            })
-            .collect();
-        let totals = transfer_totals(active.iter().map(|server| self.transfers.get(&server.id)));
-        let summary = popup_transfer_summary(locale, &totals, active.len());
-        let current_file = active
-            .iter()
-            .find_map(|server| {
-                self.transfers.get(&server.id).and_then(|snapshot| {
-                    snapshot
-                        .files
-                        .iter()
-                        .find(|file| file.uploading)
-                        .map(|file| {
-                            let filename = Path::new(&file.name)
-                                .file_name()
-                                .unwrap_or_default()
-                                .to_string_lossy();
-                            format!(
-                                "{}: {} - {}/s",
-                                server.display_name(),
-                                filename,
-                                format_bytes(file.speed.max(0.0) as u64)
-                            )
-                        })
-                })
-            })
-            .unwrap_or_else(|| {
-                if active.iter().any(|server| {
-                    self.transfers
-                        .get(&server.id)
-                        .is_some_and(|snapshot| snapshot.queued > 0 && snapshot.uploading == 0)
-                }) {
-                    match locale {
-                        Locale::English => {
-                            "Queued locally; waiting for write-back delay or upload slot".into()
-                        }
-                        Locale::Chinese => "已在本地排队，等待写回延迟或上传槽位".into(),
-                    }
-                } else {
-                    locale.text(TextKey::WaitingRemoteConfirmation).into()
-                }
-            });
-
-        let header = row![
-            text(locale.text(TextKey::FileTransfer)).size(18),
-            Space::new().width(Fill),
-            button(if self.transfer_popup_expanded {
-                locale.text(TextKey::HideDetails)
-            } else {
-                locale.text(TextKey::ShowDetails)
-            })
-            .on_press(Message::TogglePopupDetails),
-            button("x").on_press(Message::ClosePopup(window)),
-        ]
-        .spacing(8)
-        .align_y(Center);
-        let mut content = column![
-            header,
-            text(summary).size(14),
-            progress_bar(0.0..=100.0, totals.percentage as f32),
-            text(current_file).size(12),
-        ]
-        .spacing(8);
-
-        if self.transfer_popup_expanded {
-            let mut details = column![].spacing(8);
-            for server in active {
-                details = details.push(transfer_connection_view(
-                    server,
-                    self.transfers.get(&server.id),
-                    self.transfer_errors.get(&server.id),
-                    locale,
-                ));
-            }
-            content = content.push(scrollable(details).height(Fill));
-        }
-
-        container(content)
-            .padding(14)
-            .width(Fill)
-            .height(Fill)
-            .into()
+        ui::transfers::popup_view(self, window)
     }
-}
-
-struct ConnectionCardState<'a> {
-    status: MountStatus,
-    busy: bool,
-    transfer: Option<&'a TransferSnapshot>,
-    transfer_unavailable: bool,
-    capacity: Option<&'a CapacityInfo>,
-    capacity_checking: bool,
-    can_modify: bool,
-    confirming_remove: bool,
-    waiting_unmount: bool,
-    operation_error: Option<&'a ConnectionOperationError>,
-    has_interactive_terminal: bool,
-    auto_mount_at_login: bool,
-    login_startup_available: bool,
-    list_mode: ConnectionListMode,
-    selected: bool,
-    can_move_up: bool,
-    can_move_down: bool,
-    connection_list_saving: bool,
-}
-
-fn capacity_progress_view(
-    capacity: Option<&CapacityInfo>,
-    checking: bool,
-    locale: Locale,
-) -> Element<'static, Message> {
-    let (percentage, label) = capacity_progress_state(capacity, checking, locale);
-    let content: Element<'static, Message> = stack![
-        quota_progress_layers(
-            percentage,
-            capacity.and_then(CapacityInfo::soft_limit_percent),
-        ),
-        container(text(label).size(12))
-            .width(Fill)
-            .height(Length::Fixed(22.0))
-            .center_x(Fill)
-            .center_y(Length::Fixed(22.0)),
-    ]
-    .width(Fill)
-    .height(Length::Fixed(22.0))
-    .into();
-
-    if let Some(help) = capacity_soft_limit_help(capacity, locale) {
-        tooltip(
-            content,
-            container(text(help).size(12))
-                .padding(8)
-                .style(container::rounded_box),
-            tooltip::Position::FollowCursor,
-        )
-        .into()
-    } else {
-        content
-    }
-}
-
-fn inode_progress_view(inode: &InodeInfo, locale: Locale) -> Element<'static, Message> {
-    let label = match locale {
-        Locale::English => format!(
-            "Inodes: {} / {} used ({}%)",
-            inode.used, inode.total, inode.percent
-        ),
-        Locale::Chinese => format!(
-            "inode：已用 {} / {}（{}%）",
-            inode.used, inode.total, inode.percent
-        ),
-    };
-    let content: Element<'static, Message> = stack![
-        quota_progress_layers(
-            quota_usage_percent(inode.used, inode.total),
-            inode.soft_limit_percent(),
-        ),
-        container(text(label).size(12))
-            .width(Fill)
-            .height(Length::Fixed(22.0))
-            .center_x(Fill)
-            .center_y(Length::Fixed(22.0)),
-    ]
-    .width(Fill)
-    .height(Length::Fixed(22.0))
-    .into();
-
-    if let Some(help) = inode_soft_limit_help(inode, locale) {
-        tooltip(
-            content,
-            container(text(help).size(12))
-                .padding(8)
-                .style(container::rounded_box),
-            tooltip::Position::FollowCursor,
-        )
-        .into()
-    } else {
-        content
-    }
-}
-
-fn quota_progress_layers(percentage: f32, soft_percent: Option<f32>) -> Element<'static, Message> {
-    let percentage = percentage.clamp(0.0, 100.0);
-    let soft_percent = soft_percent
-        .map(|percent| percent.clamp(0.0, 100.0))
-        .filter(|percent| *percent < 100.0);
-    let soft_marker = soft_percent.map(|percent| {
-        let left = (percent * 100.0).round() as u16;
-        let right = 10_000u16.saturating_sub(left);
-        row![
-            Space::new().width(Length::FillPortion(left.max(1))),
-            rule::vertical(1).style(|theme: &Theme| rule::Style {
-                color: if theme
-                    .extended_palette()
-                    .background
-                    .base
-                    .color
-                    .relative_luminance()
-                    > 0.5
-                {
-                    Color::from_rgb(0.25, 0.25, 0.25)
-                } else {
-                    Color::from_rgb(0.75, 0.75, 0.75)
-                },
-                radius: 0.0.into(),
-                fill_mode: rule::FillMode::Full,
-                snap: true,
-            }),
-            Space::new().width(Length::FillPortion(right.max(1))),
-        ]
-        .width(Fill)
-        .height(Length::Fixed(22.0))
-    });
-    stack![
-        progress_bar(0.0..=100.0, percentage).girth(Length::Fixed(22.0)),
-        soft_marker,
-    ]
-    .width(Fill)
-    .height(Length::Fixed(22.0))
-    .into()
 }
 
 fn quota_usage_percent(used: u64, total: u64) -> f32 {
@@ -9254,6 +7368,7 @@ fn quota_usage_percent(used: u64, total: u64) -> f32 {
     (used as f64 * 100.0 / total as f64).clamp(0.0, 100.0) as f32
 }
 
+#[cfg(test)]
 fn capacity_progress_state(
     capacity: Option<&CapacityInfo>,
     checking: bool,
@@ -9264,13 +7379,27 @@ fn capacity_progress_state(
             quota_usage_percent(capacity.used, capacity.total),
             match locale {
                 Locale::English => format!(
-                    "Capacity: {} / {} used ({}%)",
+                    "{}: {} / {} used ({}%)",
+                    if capacity.source
+                        == mountmate_core::capacity::CapacitySource::LustreProjectQuota
+                    {
+                        "Quota snapshot"
+                    } else {
+                        "Capacity"
+                    },
                     format_bytes(capacity.used),
                     format_bytes(capacity.total),
                     capacity.percent
                 ),
                 Locale::Chinese => format!(
-                    "容量：已用 {} / {}（{}%）",
+                    "{}：已用 {} / {}（{}%）",
+                    if capacity.source
+                        == mountmate_core::capacity::CapacitySource::LustreProjectQuota
+                    {
+                        "配额快照"
+                    } else {
+                        "容量"
+                    },
                     format_bytes(capacity.used),
                     format_bytes(capacity.total),
                     capacity.percent
@@ -9335,308 +7464,6 @@ fn inode_soft_limit_help(inode: &InodeInfo, locale: Locale) -> Option<String> {
         ),
         Locale::Chinese => format!("inode 软配额：{}（{percent:.0}%）", inode.soft_total?),
     })
-}
-
-fn connection_card<'a>(
-    server: &'a ServerConfig,
-    state: ConnectionCardState<'a>,
-    locale: Locale,
-    mappings: Option<Element<'a, Message>>,
-) -> Element<'a, Message> {
-    let ConnectionCardState {
-        status,
-        busy,
-        transfer,
-        transfer_unavailable,
-        capacity,
-        capacity_checking,
-        can_modify,
-        confirming_remove,
-        waiting_unmount,
-        operation_error,
-        has_interactive_terminal,
-        auto_mount_at_login,
-        login_startup_available,
-        list_mode,
-        selected,
-        can_move_up,
-        can_move_down,
-        connection_list_saving,
-    } = state;
-    let id = server.id.clone();
-    let host = format!("{}@{}:{}", server.user, server.host, server.port);
-    let remote = if server.remote_path.is_empty() {
-        "~".to_owned()
-    } else {
-        server.remote_path.clone()
-    };
-    let operation_label = if waiting_unmount {
-        match locale {
-            Locale::English => "Cancel pending unmount",
-            Locale::Chinese => "取消等待卸载",
-        }
-    } else if matches!(status, MountStatus::Mounted | MountStatus::Starting) {
-        locale.text(TextKey::Unmount)
-    } else {
-        locale.text(TextKey::Mount)
-    };
-    let mut operation = button(operation_label);
-    if waiting_unmount {
-        operation = operation.on_press(Message::CancelPendingUnmount(id.clone()));
-    } else if !busy {
-        operation = operation.on_press(Message::Mount(id.clone()));
-    }
-    let mut open = button(locale.text(TextKey::Open));
-    if status == MountStatus::Mounted && !busy {
-        open = open.on_press(Message::Open(id.clone()));
-    }
-    let mut title = row![text(server.display_name()).size(22)]
-        .spacing(8)
-        .align_y(Center);
-    if auto_mount_at_login && list_mode != ConnectionListMode::Batch {
-        title = title.push(
-            text(match locale {
-                Locale::English => "At login",
-                Locale::Chinese => "登录自启",
-            })
-            .size(12),
-        );
-    }
-    let mut tag_row = row![].spacing(6).align_y(Center);
-    for tag in &server.tags {
-        if list_mode == ConnectionListMode::Tags {
-            tag_row =
-                tag_row.push(
-                    container(
-                        row![
-                            text(tag).size(11),
-                            button(text("×").size(10))
-                                .padding([1, 5])
-                                .style(button::secondary)
-                                .on_press_maybe((!connection_list_saving).then_some(
-                                    Message::RemoveConnectionTag(id.clone(), tag.clone())
-                                )),
-                        ]
-                        .spacing(3)
-                        .align_y(Center),
-                    )
-                    .padding([1, 4])
-                    .style(container::rounded_box),
-                );
-        } else {
-            tag_row = tag_row.push(container(text(tag).size(11)).padding([2, 5]));
-        }
-    }
-    let tag_row = scrollable(tag_row)
-        .direction(iced::widget::scrollable::Direction::Horizontal(
-            iced::widget::scrollable::Scrollbar::new(),
-        ))
-        .height(Length::Shrink);
-    let mut details = column![
-        title,
-        tag_row,
-        text(host).size(15),
-        text(if server.mounts.is_empty() {
-            format!("{}  ->  {}", remote, display_mountpoint(server, locale))
-        } else {
-            match locale {
-                Locale::English => format!(
-                    "{} mount points · shared authentication",
-                    server.mounts.len() + usize::from(server.primary_mount)
-                ),
-                Locale::Chinese => format!(
-                    "{} 个挂载点 · 共用认证信息",
-                    server.mounts.len() + usize::from(server.primary_mount)
-                ),
-            }
-        })
-        .size(14),
-        text(status_label(locale, status)).size(13),
-    ]
-    .spacing(4)
-    .width(Fill);
-    if status == MountStatus::Mounted && server.mounts.is_empty() {
-        details = details.push(capacity_progress_view(capacity, capacity_checking, locale));
-        if let Some(inode) = capacity.and_then(|capacity| capacity.inode.as_ref()) {
-            details = details.push(inode_progress_view(inode, locale));
-        }
-        if transfer_unavailable {
-            details = details.push(text(locale.text(TextKey::TransferStateUnavailable)).size(13));
-        } else if let Some(snapshot) = transfer.filter(|snapshot| transfer_is_active(snapshot)) {
-            details = details
-                .push(text(transfer_label(locale, snapshot)).size(13))
-                .push(progress_bar(0.0..=100.0, snapshot.percentage as f32));
-        }
-    }
-    if let Some(error) = operation_error {
-        let operation = error.operation;
-        details = details.push(
-            container(
-                column![
-                    text(mount_error_summary(locale, &error.cause))
-                        .size(13)
-                        .style(text::danger),
-                    row![
-                        button(match locale {
-                            Locale::English => "Retry",
-                            Locale::Chinese => "重试",
-                        })
-                        .on_press(mount_error_message(
-                            id.clone(),
-                            operation,
-                            MountErrorAction::Retry,
-                        )),
-                        button(match locale {
-                            Locale::English => "View full log",
-                            Locale::Chinese => "查看完整日志",
-                        })
-                        .on_press(mount_error_message(
-                            id.clone(),
-                            operation,
-                            MountErrorAction::ViewLog,
-                        )),
-                        button(match locale {
-                            Locale::English => "Dismiss",
-                            Locale::Chinese => "关闭",
-                        })
-                        .on_press(mount_error_message(
-                            id.clone(),
-                            operation,
-                            MountErrorAction::Dismiss,
-                        )),
-                    ]
-                    .spacing(8),
-                ]
-                .spacing(6),
-            )
-            .padding(10)
-            .width(Fill)
-            .style(container::rounded_box),
-        );
-    }
-    if matches!(
-        list_mode,
-        ConnectionListMode::Batch | ConnectionListMode::Tags
-    ) {
-        let selection_id = id.clone();
-        if list_mode == ConnectionListMode::Tags {
-            return container(
-                row![
-                    checkbox(selected).on_toggle(move |selected| {
-                        Message::BatchSelectionChanged(selection_id.clone(), selected)
-                    }),
-                    details,
-                ]
-                .spacing(12)
-                .align_y(Center),
-            )
-            .padding(16)
-            .width(Fill)
-            .style(container::rounded_box)
-            .into();
-        }
-        let startup_id = id.clone();
-        let startup_control: Element<'_, Message> = if login_startup_available
-            && !connection_list_saving
-        {
-            checkbox(auto_mount_at_login)
-                .label(match locale {
-                    Locale::English => "At login",
-                    Locale::Chinese => "登录自启",
-                })
-                .on_toggle(move |enabled| Message::BatchStartupChanged(startup_id.clone(), enabled))
-                .into()
-        } else if login_startup_available {
-            checkbox(auto_mount_at_login)
-                .label(match locale {
-                    Locale::English => "At login",
-                    Locale::Chinese => "登录自启",
-                })
-                .into()
-        } else {
-            text(match locale {
-                Locale::English => "Interactive login",
-                Locale::Chinese => "交互式登录",
-            })
-            .size(12)
-            .into()
-        };
-        return container(
-            row![
-                checkbox(selected).on_toggle(move |selected| {
-                    Message::BatchSelectionChanged(selection_id.clone(), selected)
-                }),
-                details,
-                startup_control,
-            ]
-            .spacing(12)
-            .align_y(Center),
-        )
-        .padding(16)
-        .width(Fill)
-        .style(container::rounded_box)
-        .into();
-    }
-    if list_mode == ConnectionListMode::Reorder {
-        return container(
-            row![
-                details,
-                button("^").on_press_maybe(
-                    (can_move_up && !connection_list_saving)
-                        .then_some(Message::MoveConnection(id.clone(), -1)),
-                ),
-                button("v").on_press_maybe(
-                    (can_move_down && !connection_list_saving)
-                        .then_some(Message::MoveConnection(id.clone(), 1)),
-                ),
-            ]
-            .spacing(8)
-            .align_y(Center),
-        )
-        .padding(16)
-        .width(Fill)
-        .style(container::rounded_box)
-        .into();
-    }
-    let edit = button(locale.text(TextKey::Edit))
-        .on_press_maybe((!connection_list_saving).then_some(Message::Edit(id.clone())));
-    let actions: Element<'_, Message> = if confirming_remove {
-        row![
-            button(locale.text(TextKey::Cancel)).on_press(Message::CancelRemove),
-            button(locale.text(TextKey::ConfirmRemove)).on_press(Message::ConfirmRemove),
-        ]
-        .spacing(8)
-        .into()
-    } else {
-        let mut actions = row![edit].spacing(8);
-        if has_interactive_terminal {
-            actions = actions.push(
-                button(locale.text(TextKey::OpenInteractiveTerminal))
-                    .on_press(Message::OpenInteractiveTerminal(id.clone())),
-            );
-        }
-        actions
-            .push(
-                button(locale.text(TextKey::Remove))
-                    .on_press_maybe(can_modify.then_some(Message::Remove(id))),
-            )
-            .into()
-    };
-    let content: Element<'a, Message> = if let Some(mappings) = mappings {
-        column![row![details, actions].spacing(8).align_y(Center), mappings]
-            .spacing(12)
-            .into()
-    } else {
-        row![details, operation, open, actions]
-            .spacing(8)
-            .align_y(Center)
-            .into()
-    };
-    container(content)
-        .padding(16)
-        .width(Fill)
-        .style(container::rounded_box)
-        .into()
 }
 
 fn visible_connections<'a>(
@@ -9794,10 +7621,15 @@ fn freeze_ssh_config_fields<'a>(
     if source_locked {
         tooltip(
             read_only::freeze(content),
-            text(match locale {
-                Locale::English => "Read from SSH config; edit the source file and reload.",
-                Locale::Chinese => "来自 SSH 配置；请修改源文件后重新读取。",
-            }),
+            container(
+                text(match locale {
+                    Locale::English => "Read from SSH config; edit the source file and reload.",
+                    Locale::Chinese => "来自 SSH 配置；请修改源文件后重新读取。",
+                })
+                .size(12),
+            )
+            .padding([6, 10])
+            .style(ui::theme::tooltip_card),
             tooltip::Position::FollowCursor,
         )
         .into()
@@ -9812,10 +7644,11 @@ impl ConnectionEditorControls {
         if self.locked {
             tooltip(
                 read_only::freeze(content),
-                text(connection_settings_locked_help(self.locale)).size(13),
+                container(text(connection_settings_locked_help(self.locale)).size(12))
+                    .padding([6, 10])
+                    .style(ui::theme::tooltip_card),
                 tooltip::Position::FollowCursor,
             )
-            .style(container::rounded_box)
             .into()
         } else {
             content
@@ -9836,6 +7669,7 @@ impl ConnectionEditorControls {
                     (!self.locked)
                         .then_some(move |value| Message::ConnectionFieldChanged(field, value))
                 )
+                .style(ui::theme::input)
                 .width(Fill),
         ]
         .spacing(5)
@@ -9862,6 +7696,7 @@ impl ConnectionEditorControls {
                 CredentialKind::Password => Message::PasswordChanged(SecretInput(value)),
                 CredentialKind::KeyPassphrase => Message::KeyPassphraseChanged(SecretInput(value)),
             }))
+            .style(ui::theme::input)
             .width(Fill);
         let mut control = column![connection_field_label(label, required), input]
             .spacing(5)
@@ -9894,11 +7729,16 @@ impl ConnectionEditorControls {
             };
             control = control.push(
                 row![
-                    text(state_text).size(12),
-                    button(match locale {
-                        Locale::English => "Clear stored value",
-                        Locale::Chinese => "清除已存值",
-                    })
+                    text(state_text).size(12).style(ui::theme::text_secondary),
+                    button(
+                        text(match locale {
+                            Locale::English => "Clear stored value",
+                            Locale::Chinese => "清除已存值",
+                        })
+                        .size(12),
+                    )
+                    .padding([4, 10])
+                    .style(ui::theme::button_secondary)
                     .on_press_maybe((!self.locked).then_some(Message::ClearSecret(kind))),
                 ]
                 .spacing(8)
@@ -9926,30 +7766,19 @@ impl ConnectionEditorControls {
                         (!self.locked)
                             .then_some(move |value| Message::ConnectionFieldChanged(field, value))
                     )
+                    .style(ui::theme::input)
                     .width(Fill),
-                button(browse_label).on_press_maybe((!self.locked).then_some(browse)),
+                button(text(browse_label).size(13))
+                    .padding([7, 12])
+                    .style(ui::theme::button_secondary)
+                    .on_press_maybe((!self.locked).then_some(browse)),
             ]
-            .spacing(8),
+            .spacing(8)
+            .align_y(Center),
         ]
         .spacing(5)
         .width(Fill)
     }
-}
-
-fn connection_pick_list_style(
-    theme: &Theme,
-    status: pick_list::Status,
-    locked: bool,
-) -> pick_list::Style {
-    let mut style = pick_list::default(theme, status);
-    if locked {
-        let palette = theme.extended_palette();
-        style.background = palette.background.weak.color.into();
-        style.text_color = palette.background.strong.color;
-        style.handle_color = palette.background.strong.color;
-        style.border.color = palette.background.strong.color;
-    }
-    style
 }
 
 fn connection_input_id(field: ConnectionField) -> &'static str {
@@ -9979,9 +7808,11 @@ fn connection_input_placeholder(field: ConnectionField) -> &'static str {
 }
 
 fn connection_field_label<'a>(label: &'a str, required: bool) -> iced::widget::Row<'a, Message> {
-    let mut content = row![text(label).size(13)].spacing(3).align_y(Center);
+    let mut content = row![text(label).size(12).style(ui::theme::text_secondary)]
+        .spacing(3)
+        .align_y(Center);
     if required {
-        content = content.push(text("*").size(13).color(Color::from_rgb8(210, 48, 48)));
+        content = content.push(text("*").size(12).style(ui::theme::text_danger));
     }
     content
 }
@@ -10000,11 +7831,14 @@ fn setting_picker<'a>(
         .or_else(|| Some(selected_custom_setting_option(kind, value, locale)));
     column![
         row![
-            text(label).size(13),
+            text(label).size(12).style(ui::theme::text_secondary),
             settings_help(setting_help(kind, locale))
         ]
-        .spacing(5),
-        pick_list(options, selected, Message::SettingOptionChanged).width(Fill),
+        .spacing(5)
+        .align_y(Center),
+        pick_list(options, selected, Message::SettingOptionChanged)
+            .style(|t, s| ui::theme::pick_list_style(t, s, false))
+            .width(Fill),
     ]
     .spacing(5)
     .width(Fill)
@@ -10381,11 +8215,16 @@ fn validate_upload_transfers(value: &str, locale: Locale) -> Result<u16, String>
 
 fn settings_help<'a>(help: &'a str) -> Element<'a, Message> {
     tooltip(
-        container(text("?").size(13)).padding([0, 5]),
+        container(ui::svg_icons::icon(
+            ui::svg_icons::Icon::Info,
+            13.0,
+            ui::svg_icons::IconTone::Muted,
+        ))
+        .padding([1, 2]),
         container(text(help).size(12))
-            .padding(8)
-            .width(Length::Fixed(320.0))
-            .style(container::rounded_box),
+            .padding([8, 10])
+            .width(Length::Fixed(300.0))
+            .style(ui::theme::tooltip_card),
         tooltip::Position::FollowCursor,
     )
     .into()
@@ -10419,25 +8258,6 @@ fn auto_transfer_help(locale: Locale) -> &'static str {
             "Shows the shared transfer popup when uploads are queued. Hiding it does not stop uploads."
         }
         Locale::Chinese => "有待上传任务时显示共享传输弹窗。隐藏弹窗不会停止上传。",
-    }
-}
-
-fn split_remote_path(value: &str) -> (String, String) {
-    // Keep the editable suffix intact. Normalizing here would erase a newly
-    // typed separator or space before the user can enter the next component.
-    if let Some(suffix) = value.strip_prefix('/') {
-        ("/".into(), suffix.into())
-    } else {
-        ("$HOME".into(), value.into())
-    }
-}
-
-fn compose_remote_path(base: &str, suffix: &str) -> String {
-    // ConnectionDraft::validate normalizes the completed path when saving.
-    if base == "/" {
-        format!("/{suffix}")
-    } else {
-        suffix.into()
     }
 }
 
@@ -10858,23 +8678,7 @@ fn parse_accent_color(value: &str) -> Option<Color> {
 }
 
 fn application_theme(mode: AppearanceMode, accent: AccentColor, system_dark: bool) -> Theme {
-    let dark = match mode {
-        AppearanceMode::System => system_dark,
-        AppearanceMode::Light => false,
-        AppearanceMode::Dark => true,
-    };
-    let mut palette = if dark { Palette::DARK } else { Palette::LIGHT };
-    palette.primary = match (accent, dark) {
-        (AccentColor::Blue | AccentColor::Custom, false) => Color::from_rgb8(52, 103, 209),
-        (AccentColor::Blue | AccentColor::Custom, true) => Color::from_rgb8(110, 168, 254),
-        (AccentColor::Green, false) => Color::from_rgb8(46, 125, 50),
-        (AccentColor::Green, true) => Color::from_rgb8(102, 187, 106),
-        (AccentColor::Amber, false) => Color::from_rgb8(154, 103, 0),
-        (AccentColor::Amber, true) => Color::from_rgb8(255, 200, 87),
-        (AccentColor::Purple, false) => Color::from_rgb8(123, 44, 191),
-        (AccentColor::Purple, true) => Color::from_rgb8(187, 134, 252),
-    };
-    Theme::custom("SSH MountMate", palette)
+    ui::theme::application_theme(mode, accent, system_dark)
 }
 
 fn localize_service_error(locale: Locale, error: &ServiceError) -> String {
@@ -10956,8 +8760,12 @@ fn settings_folder_input<'a>(
                     SettingsField::CacheRoot => "settings-cache-root",
                 })
                 .on_input(move |value| Message::SettingsFieldChanged(field, value))
+                .style(ui::theme::input)
                 .width(Fill),
-            button(browse_label).on_press(browse),
+            button(browse_label)
+                .padding([7, 12])
+                .style(ui::theme::button_secondary)
+                .on_press(browse),
         ]
         .spacing(8),
     )
@@ -10967,9 +8775,12 @@ fn labeled_control<'a>(
     label: &'a str,
     control: impl Into<Element<'a, Message>>,
 ) -> iced::widget::Column<'a, Message> {
-    column![text(label).size(13), control.into()]
-        .spacing(5)
-        .width(Fill)
+    column![
+        text(label).size(12).style(ui::theme::text_secondary),
+        control.into(),
+    ]
+    .spacing(5)
+    .width(Fill)
 }
 
 fn labeled_control_with_help<'a>(
@@ -10978,9 +8789,12 @@ fn labeled_control_with_help<'a>(
     help: &'a str,
 ) -> iced::widget::Column<'a, Message> {
     column![
-        row![text(label).size(13), settings_help(help)]
-            .spacing(5)
-            .align_y(Center),
+        row![
+            text(label).size(12).style(ui::theme::text_secondary),
+            settings_help(help),
+        ]
+        .spacing(5)
+        .align_y(Center),
         control.into(),
     ]
     .spacing(5)
@@ -11058,42 +8872,6 @@ fn localized_draft_field(field: &str) -> &str {
         "SSH config file" => "SSH 配置文件",
         _ => field,
     }
-}
-
-fn saving_editor_shell<'a>(
-    header: impl Into<Element<'a, Message>>,
-    status: &'a str,
-    locale: Locale,
-) -> Element<'a, Message> {
-    editor_shell(
-        header,
-        container(text(match locale {
-            Locale::English => "Saving changes. Please wait...",
-            Locale::Chinese => "正在保存修改，请稍候……",
-        }))
-        .center_x(Fill)
-        .center_y(Fill),
-        status,
-    )
-}
-
-fn editor_shell<'a>(
-    header: impl Into<Element<'a, Message>>,
-    content: impl Into<Element<'a, Message>>,
-    status: &'a str,
-) -> Element<'a, Message> {
-    container(
-        column![
-            header.into(),
-            container(content.into()).height(Fill).width(Fill),
-            row![text(status), Space::new().width(Fill), text(VERSION)],
-        ]
-        .spacing(16),
-    )
-    .padding(18)
-    .width(Fill)
-    .height(Fill)
-    .into()
 }
 
 const LOG_VIEW_LIMIT: u64 = 2 * 1024 * 1024;
@@ -11183,333 +8961,122 @@ fn validate_setting_value(
     Ok(())
 }
 
-struct ManagedProfileSnapshot {
-    path: PathBuf,
-    content: Option<Vec<u8>>,
+fn display_mountpoint(server: &ServerConfig, observed: Option<&Path>, locale: Locale) -> String {
+    if let Some(path) = observed {
+        mountpoint_open_path(path, cfg!(windows))
+            .to_string_lossy()
+            .into_owned()
+    } else if server.mountpoint.is_empty() {
+        locale.text(TextKey::AutoMountpoint).into()
+    } else {
+        server.mountpoint.clone()
+    }
 }
 
-fn capture_managed_profile(
-    previous: Option<&ServerConfig>,
-) -> Result<Option<ManagedProfileSnapshot>, String> {
-    let Some(previous) = previous.filter(|server| server.ssh_config_managed) else {
-        return Ok(None);
-    };
-    let path = PathBuf::from(previous.managed_ssh_config_path.trim());
-    if path.as_os_str().is_empty() {
-        return Ok(None);
-    }
-    let content = match fs::read(&path) {
-        Ok(content) => Some(content),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(format!("{}: {error}", path.display())),
-    };
-    Ok(Some(ManagedProfileSnapshot { path, content }))
+fn begin_mount_read(id: &str, sequence: &mut u64, pending: &mut HashMap<String, u64>) -> u64 {
+    *sequence = sequence.wrapping_add(1);
+    pending.insert(id.to_owned(), *sequence);
+    *sequence
 }
 
-fn rollback_prepared_managed_profile(
-    prepared: &ServerConfig,
-    previous: Option<&ManagedProfileSnapshot>,
-) -> Result<(), String> {
-    if !prepared.ssh_config_managed {
-        return Ok(());
+fn accept_mount_observation(
+    id: &str,
+    request: u64,
+    observation: MountObservation,
+    busy: &HashSet<String>,
+    pending: &mut HashMap<String, u64>,
+    observations: &mut HashMap<String, MountObservation>,
+) -> Option<Result<MountStatus, String>> {
+    if pending.get(id) != Some(&request) {
+        return None;
     }
-    let prepared_path = PathBuf::from(prepared.managed_ssh_config_path.trim());
-    if let Some(previous) = previous.filter(|snapshot| snapshot.path == prepared_path)
-        && let Some(content) = &previous.content
+    pending.remove(id);
+    if busy.contains(id) {
+        return None;
+    }
+    let status = observation
+        .as_ref()
+        .map(|(status, _)| *status)
+        .map_err(Clone::clone);
+    observations.insert(id.to_owned(), observation);
+    Some(status)
+}
+
+fn mount_button_action(
+    id: &str,
+    status: MountStatus,
+    waiting: bool,
+    unavailable: bool,
+    locale: Locale,
+) -> (String, Message) {
+    if waiting {
+        return (
+            match locale {
+                Locale::English => "Cancel pending unmount",
+                Locale::Chinese => "取消等待卸载",
+            }
+            .into(),
+            Message::CancelPendingUnmount(id.into()),
+        );
+    }
+    if unavailable {
+        return (
+            match locale {
+                Locale::English => "Check status",
+                Locale::Chinese => "检查状态",
+            }
+            .into(),
+            Message::CheckMount(id.into()),
+        );
+    }
+    let operation = if matches!(status, MountStatus::Mounted | MountStatus::Starting) {
+        MountOperation::Unmount
+    } else {
+        MountOperation::Mount
+    };
+    (
+        locale
+            .text(if operation == MountOperation::Unmount {
+                TextKey::Unmount
+            } else {
+                TextKey::Mount
+            })
+            .into(),
+        Message::MountRequested(id.into(), operation),
+    )
+}
+
+fn connection_status_label(
+    locale: Locale,
+    status: MountStatus,
+    counts: Option<(usize, usize)>,
+    unavailable: bool,
+) -> String {
+    if unavailable {
+        return match locale {
+            Locale::English => "Status unavailable",
+            Locale::Chinese => "状态暂不可用",
+        }
+        .into();
+    }
+    if let Some((mounted, total)) = counts
+        && mounted > 0
+        && mounted < total
     {
-        return storage::atomic_write(&previous.path, content).map_err(|error| error.to_string());
-    }
-    remove_managed_ssh_server(prepared).map_err(|error| error.to_string())
-}
-
-struct PreparedSecret {
-    kind: CredentialKind,
-    obscured: Option<String>,
-    credential: Option<String>,
-    change: Option<CredentialChange>,
-}
-
-impl PreparedSecret {
-    fn apply(&self, server: &mut ServerConfig) {
-        let Some(reference) = &self.credential else {
-            return;
+        return match locale {
+            Locale::English => format!("Partially mounted ({mounted}/{total})"),
+            Locale::Chinese => format!("部分已挂载（{mounted}/{total}）"),
         };
-        match self.kind {
-            CredentialKind::Password => {
-                server.password_credential.clone_from(reference);
-            }
-            CredentialKind::KeyPassphrase => {
-                server.key_pass_credential.clone_from(reference);
-            }
-        }
     }
+    status_label(locale, status).into()
 }
 
-fn prepare_secret_action(
-    service: &MountService,
-    storage: CredentialStorage,
-    server_id: &str,
-    kind: CredentialKind,
-    action: &SecretAction,
-) -> Result<PreparedSecret, String> {
-    let SecretAction::Obscure(secret) = action else {
-        return Ok(PreparedSecret {
-            kind,
-            obscured: None,
-            credential: None,
-            change: None,
-        });
-    };
-    let obscured = service
-        .obscure_secret(secret)
-        .map_err(|error| error.to_string())?;
-    if storage == CredentialStorage::Obscure {
-        return Ok(PreparedSecret {
-            kind,
-            obscured: Some(obscured),
-            credential: None,
-            change: None,
-        });
-    }
-    let reference = credential_reference(server_id, kind);
-    let change = replace_verified(&SystemCredentialStore, &reference, secret)
-        .map_err(|error| error.to_string())?;
-    Ok(PreparedSecret {
-        kind,
-        obscured: Some(obscured),
-        credential: Some(reference),
-        change: Some(change),
-    })
-}
-
-fn rollback_prepared_secret(secret: &PreparedSecret) -> Result<(), String> {
-    if let Some(change) = &secret.change {
-        rollback_change(&SystemCredentialStore, change).map_err(|error| error.to_string())
+fn mountpoint_open_path(path: &Path, windows: bool) -> PathBuf {
+    let value = path.to_string_lossy();
+    if windows && is_drive_mountpoint(&value) {
+        PathBuf::from(format!("{value}\\"))
     } else {
-        Ok(())
-    }
-}
-
-fn rollback_prepared_secrets<'a>(
-    secrets: impl IntoIterator<Item = &'a PreparedSecret>,
-) -> Result<(), String> {
-    let mut errors = Vec::new();
-    for secret in secrets {
-        if let Err(error) = rollback_prepared_secret(secret) {
-            errors.push(error);
-        }
-    }
-    if errors.is_empty() {
-        Ok(())
-    } else {
-        Err(errors.join("; "))
-    }
-}
-
-struct CredentialStorageMigration {
-    migrations: Vec<CredentialMigration>,
-    retired_references: Vec<String>,
-}
-
-impl CredentialStorageMigration {
-    fn retire_system_references(&self) -> Result<(), String> {
-        delete_credential_references(&SystemCredentialStore, &self.retired_references)
-            .map_err(|error| error.to_string())
-    }
-}
-
-fn rollback_credential_storage_change(
-    paths: &AppPaths,
-    previous_servers: &[ServerConfig],
-    migration: Option<&CredentialStorageMigration>,
-    message: String,
-) -> String {
-    let Some(migration) = migration else {
-        return message;
-    };
-    rollback_migrations_after_persistence(paths, previous_servers, &migration.migrations, message)
-}
-
-fn credential_presence_summary(stage: &str, servers: &[ServerConfig]) -> String {
-    let records = servers
-        .iter()
-        .map(|server| {
-            format!(
-                "{}[password_obscured={},password_reference={},key_pass_obscured={},key_pass_reference={}]",
-                server.id,
-                !server.password_obscured.is_empty(),
-                !server.password_credential.is_empty(),
-                !server.key_pass_obscured.is_empty(),
-                !server.key_pass_credential.is_empty(),
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(",");
-    format!("credential migration {stage}: {records}")
-}
-
-fn rollback_migrations_after_persistence(
-    paths: &AppPaths,
-    previous_servers: &[ServerConfig],
-    migrations: &[CredentialMigration],
-    mut message: String,
-) -> String {
-    match storage::save_servers(paths, previous_servers) {
-        Ok(()) => {
-            for migration in migrations.iter().rev() {
-                if let Err(rollback) = migration.rollback(&SystemCredentialStore) {
-                    message.push_str(&format!("; credential rollback failed: {rollback}"));
-                }
-            }
-        }
-        Err(rollback) => {
-            // Keep the verified system representation when the server record
-            // could not be restored; deleting it here could remove the last
-            // usable copy referenced by the persisted record.
-            message.push_str(&format!("; server rollback failed: {rollback}"));
-        }
-    }
-    message
-}
-
-fn migrate_servers_for_storage(
-    paths: &AppPaths,
-    service: &MountService,
-    servers: &[ServerConfig],
-    target: CredentialStorage,
-) -> Result<CredentialStorageMigration, String> {
-    let mut migrations = Vec::with_capacity(servers.len());
-    for server in servers {
-        let result = match target {
-            CredentialStorage::System => {
-                prepare_server_to_system(server, &SystemCredentialStore, |obscured| {
-                    service
-                        .reveal_secret(obscured)
-                        .map_err(|error| CredentialError::Reveal(error.to_string()))
-                })
-            }
-            CredentialStorage::Obscure => {
-                prepare_server_to_obscure(server, &SystemCredentialStore, |secret| {
-                    service
-                        .obscure_secret(secret)
-                        .map_err(|error| CredentialError::Obscure(error.to_string()))
-                })
-            }
-        };
-        match result {
-            Ok(migration) => migrations.push(migration),
-            Err(error) => {
-                let mut message = error.to_string();
-                for migration in migrations.iter().rev() {
-                    if let Err(rollback) = migration.rollback(&SystemCredentialStore) {
-                        message.push_str(&format!("; credential rollback failed: {rollback}"));
-                    }
-                }
-                return Err(message);
-            }
-        }
-    }
-    let candidates = migrations
-        .iter()
-        .map(|migration| migration.candidate().clone())
-        .collect::<Vec<_>>();
-    let persisted_candidates =
-        persist_and_reload_servers(paths, &candidates, servers, &migrations)?;
-    let mut finalized = Vec::with_capacity(migrations.len());
-    let mut retired_references = Vec::new();
-    for migration in &migrations {
-        let Some(persisted) = persisted_candidates
-            .iter()
-            .find(|server| server.id == migration.candidate().id)
-        else {
-            return Err(rollback_migrations_after_persistence(
-                paths,
-                servers,
-                &migrations,
-                "credential migration persistence verification failed".into(),
-            ));
-        };
-        let finalized_server = match target {
-            CredentialStorage::System => migration
-                .finalize_to_system(persisted)
-                .map(|server| (server, Vec::new())),
-            CredentialStorage::Obscure => migration.finalize_to_obscure(persisted).map(|commit| {
-                let retired = commit.retired_references().to_vec();
-                (commit.into_server(), retired)
-            }),
-        };
-        match finalized_server {
-            Ok((server, retired)) => {
-                finalized.push(server);
-                retired_references.extend(retired);
-            }
-            Err(error) => {
-                return Err(rollback_migrations_after_persistence(
-                    paths,
-                    servers,
-                    &migrations,
-                    error.to_string(),
-                ));
-            }
-        }
-    }
-    persist_and_reload_servers(paths, &finalized, servers, &migrations)?;
-    Ok(CredentialStorageMigration {
-        migrations,
-        retired_references,
-    })
-}
-
-fn persist_and_reload_servers(
-    paths: &AppPaths,
-    candidate: &[ServerConfig],
-    original: &[ServerConfig],
-    migrations: &[CredentialMigration],
-) -> Result<Vec<ServerConfig>, String> {
-    let result = storage::save_servers(paths, candidate)
-        .map_err(|error| error.to_string())
-        .and_then(|_| storage::load_servers(paths).map_err(|error| error.to_string()))
-        .and_then(|persisted| {
-            (persisted == candidate)
-                .then_some(persisted)
-                .ok_or_else(|| "credential migration persistence verification failed".to_owned())
-        });
-    match result {
-        Ok(persisted) => Ok(persisted),
-        Err(error) => Err(rollback_migrations_after_persistence(
-            paths, original, migrations, error,
-        )),
-    }
-}
-
-fn delete_retired_connection_credentials(
-    previous: &ServerConfig,
-    current: &ServerConfig,
-) -> Result<(), String> {
-    let mut errors = Vec::new();
-    for (old_reference, new_reference) in [
-        (&previous.password_credential, &current.password_credential),
-        (&previous.key_pass_credential, &current.key_pass_credential),
-    ] {
-        if !old_reference.is_empty()
-            && old_reference != new_reference
-            && let Err(error) = SystemCredentialStore.delete(old_reference)
-        {
-            errors.push(error.to_string());
-        }
-    }
-    if errors.is_empty() {
-        Ok(())
-    } else {
-        Err(errors.join("; "))
-    }
-}
-
-fn display_mountpoint(server: &ServerConfig, locale: Locale) -> &str {
-    if server.mountpoint.is_empty() {
-        locale.text(TextKey::AutoMountpoint)
-    } else {
-        &server.mountpoint
+        path.to_owned()
     }
 }
 
@@ -11571,83 +9138,8 @@ fn status_publication_is_current(
     generation == current_generation && expected_status == current_status
 }
 
-fn transfer_label(locale: Locale, snapshot: &TransferSnapshot) -> String {
-    if snapshot.out_of_space {
-        match locale {
-            Locale::English => "Local VFS cache is out of space".into(),
-            Locale::Chinese => "本地 VFS 缓存空间不足".into(),
-        }
-    } else if snapshot.errors > 0 {
-        match locale {
-            Locale::English => format!("{} upload error(s)", snapshot.errors),
-            Locale::Chinese => format!("{} 个上传错误", snapshot.errors),
-        }
-    } else if snapshot.uploading > 0 {
-        if snapshot.files.is_empty() {
-            match locale {
-                Locale::English => format!(
-                    "Uploading {} file(s) - progress unavailable",
-                    snapshot.uploading
-                ),
-                Locale::Chinese => {
-                    format!("正在上传 {} 个文件 - 暂无进度", snapshot.uploading)
-                }
-            }
-        } else {
-            match locale {
-                Locale::English => format!(
-                    "Uploading {} file(s) - {:.0}%",
-                    snapshot.uploading, snapshot.percentage
-                ),
-                Locale::Chinese => format!(
-                    "正在上传 {} 个文件 - {:.0}%",
-                    snapshot.uploading, snapshot.percentage
-                ),
-            }
-        }
-    } else if snapshot.queued > 0 {
-        match locale {
-            Locale::English => format!(
-                "{} file(s) queued locally - waiting for write-back delay or upload slot - {}",
-                snapshot.queued,
-                format_bytes(snapshot.queued_bytes)
-            ),
-            Locale::Chinese => format!(
-                "{} 个文件已进入本地队列，等待写回延迟或上传槽位 - {}",
-                snapshot.queued,
-                format_bytes(snapshot.queued_bytes)
-            ),
-        }
-    } else if snapshot.synced {
-        locale.text(TextKey::CloudSynced).into()
-    } else {
-        locale.text(TextKey::CheckingCloudState).into()
-    }
-}
-
-fn transfer_file_key(file: &TransferFile) -> String {
-    let name = mountmate_core::transfer::normalized_transfer_name(&file.name);
-    if !name.is_empty() {
-        format!("name:{}", name)
-    } else {
-        format!("id:{}", file.id)
-    }
-}
-
-fn transfer_is_active(snapshot: &TransferSnapshot) -> bool {
-    snapshot.queued > 0 || snapshot.uploading > 0 || snapshot.errors > 0 || snapshot.out_of_space
-}
-
-fn transfer_failure_is_visible(consecutive_failures: u8) -> bool {
-    consecutive_failures >= 3
-}
-
-fn unmount_needs_confirmation(
-    snapshot: Option<&TransferSnapshot>,
-    transfer_unavailable: bool,
-    synced_polls: u8,
-) -> bool {
-    transfer_unavailable || !snapshot.is_some_and(|snapshot| snapshot.synced) || synced_polls < 2
+fn transfer_label(locale: Locale, snapshot: &TransferSnapshot, confirmed_synced: bool) -> String {
+    ui::transfers::human_transfer_summary(locale, snapshot, confirmed_synced)
 }
 
 fn retain_dismissed_transfers(
@@ -11671,19 +9163,19 @@ fn popup_transfer_summary(
     }
     if totals.out_of_space {
         return match locale {
-            Locale::English => "A local VFS cache is out of space".into(),
-            Locale::Chinese => "本地 VFS 缓存空间不足".into(),
+            Locale::English => "Local cache space is full".into(),
+            Locale::Chinese => "本地缓存空间不足".into(),
         };
     }
     if totals.errors > 0 {
         return match locale {
             Locale::English => format!(
-                "{} upload error(s) across {connection_count} connection(s)",
+                "{} write-back error(s) · {connection_count} mount(s)",
                 totals.errors
             ),
             Locale::Chinese => {
                 format!(
-                    "{} 个上传错误，涉及 {connection_count} 个挂载",
+                    "{} 个写回异常 · 涉及 {connection_count} 个挂载",
                     totals.errors
                 )
             }
@@ -11692,13 +9184,13 @@ fn popup_transfer_summary(
     if totals.progress_available && totals.total_bytes > 0 {
         match locale {
             Locale::English => format!(
-                "{} file(s) pending - {} of {} uploaded",
+                "Writing back {} file(s) · {} / {}",
                 totals.pending_files,
                 format_bytes(totals.transferred_bytes),
                 format_bytes(totals.total_bytes)
             ),
             Locale::Chinese => format!(
-                "{} 个文件待传 - 已上传 {} / {}",
+                "正在写回 {} 个文件 · {} / {}",
                 totals.pending_files,
                 format_bytes(totals.transferred_bytes),
                 format_bytes(totals.total_bytes)
@@ -11707,12 +9199,12 @@ fn popup_transfer_summary(
     } else {
         match locale {
             Locale::English => format!(
-                "{} file(s) pending across {connection_count} connection(s)",
+                "Writing back {} file(s) · {connection_count} mount(s)",
                 totals.pending_files
             ),
             Locale::Chinese => {
                 format!(
-                    "{} 个文件待传，涉及 {connection_count} 个挂载",
+                    "正在写回 {} 个文件 · 涉及 {connection_count} 个挂载",
                     totals.pending_files
                 )
             }
@@ -11902,8 +9394,8 @@ fn main_window_settings() -> window::Settings {
             application_id: mountmate_platform::APPLICATION_ID.into(),
             ..Default::default()
         },
-        size: Size::new(1120.0, 800.0),
-        min_size: Some(Size::new(760.0, 560.0)),
+        size: Size::new(1000.0, 680.0),
+        min_size: Some(Size::new(640.0, 500.0)),
         position: window::Position::Centered,
         exit_on_close_request: false,
         ..window::Settings::default()
@@ -12032,7 +9524,7 @@ fn transfer_window_settings() -> window::Settings {
         visible: !cfg!(windows),
         resizable: false,
         minimizable: false,
-        decorations: true,
+        decorations: false,
         level: window::Level::AlwaysOnTop,
         ..window::Settings::default()
     };
@@ -12047,9 +9539,9 @@ fn transfer_window_settings() -> window::Settings {
 
 fn transfer_popup_size(expanded: bool) -> Size {
     if expanded {
-        Size::new(560.0, 460.0)
+        Size::new(460.0, 420.0)
     } else {
-        Size::new(420.0, 180.0)
+        Size::new(356.0, 118.0)
     }
 }
 
@@ -12076,6 +9568,177 @@ fn configure_popup_window(id: window::Id, size: Size) -> Task<Message> {
             window::move_to(id, position)
         }
     })
+}
+
+#[cfg(windows)]
+fn set_native_window_theme(id: window::Id, dark: bool) -> Task<Message> {
+    use window::raw_window_handle::RawWindowHandle;
+
+    window::run(id, move |window| {
+        let Ok(handle) = window.window_handle() else {
+            return;
+        };
+        let RawWindowHandle::Win32(handle) = handle.as_raw() else {
+            return;
+        };
+        apply_windows_titlebar_theme(handle.hwnd.get(), dark);
+    })
+    .discard()
+}
+
+#[cfg(target_os = "macos")]
+fn set_native_window_theme(id: window::Id, dark: bool) -> Task<Message> {
+    use window::raw_window_handle::RawWindowHandle;
+
+    window::run(id, move |window| {
+        let Ok(handle) = window.window_handle() else {
+            return;
+        };
+        let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
+            return;
+        };
+        apply_macos_titlebar_theme(handle.ns_view.as_ptr(), dark);
+    })
+    .discard()
+}
+
+#[cfg(target_os = "macos")]
+fn apply_macos_titlebar_theme(ns_view: *mut std::ffi::c_void, dark: bool) {
+    use std::ffi::{c_char, c_void};
+
+    #[link(name = "objc")]
+    unsafe extern "C" {
+        fn objc_getClass(name: *const c_char) -> *mut c_void;
+        fn sel_registerName(name: *const c_char) -> *const c_void;
+        fn objc_msgSend();
+    }
+
+    type MsgSend0 = unsafe extern "C" fn(*mut c_void, *const c_void) -> *mut c_void;
+    type MsgSend1 = unsafe extern "C" fn(*mut c_void, *const c_void, *mut c_void) -> *mut c_void;
+    type MsgSendCStr =
+        unsafe extern "C" fn(*mut c_void, *const c_void, *const c_char) -> *mut c_void;
+    type MsgSendVoid1 = unsafe extern "C" fn(*mut c_void, *const c_void, *mut c_void);
+
+    let appearance_name = if dark {
+        c"NSAppearanceNameDarkAqua"
+    } else {
+        c"NSAppearanceNameAqua"
+    };
+
+    unsafe {
+        let send: unsafe extern "C" fn() = objc_msgSend;
+        let send_0 = std::mem::transmute::<unsafe extern "C" fn(), MsgSend0>(send);
+        let send_1 = std::mem::transmute::<unsafe extern "C" fn(), MsgSend1>(send);
+        let send_cstr = std::mem::transmute::<unsafe extern "C" fn(), MsgSendCStr>(send);
+        let send_void = std::mem::transmute::<unsafe extern "C" fn(), MsgSendVoid1>(send);
+
+        let ns_window = send_0(ns_view, sel_registerName(c"window".as_ptr()));
+        if ns_window.is_null() {
+            return;
+        }
+        let ns_string_cls = objc_getClass(c"NSString".as_ptr());
+        let ns_appearance_cls = objc_getClass(c"NSAppearance".as_ptr());
+        if ns_string_cls.is_null() || ns_appearance_cls.is_null() {
+            return;
+        }
+        let ns_name = send_cstr(
+            ns_string_cls,
+            sel_registerName(c"stringWithUTF8String:".as_ptr()),
+            appearance_name.as_ptr(),
+        );
+        if ns_name.is_null() {
+            return;
+        }
+        let appearance = send_1(
+            ns_appearance_cls,
+            sel_registerName(c"appearanceNamed:".as_ptr()),
+            ns_name,
+        );
+        if appearance.is_null() {
+            return;
+        }
+        send_void(
+            ns_window,
+            sel_registerName(c"setAppearance:".as_ptr()),
+            appearance,
+        );
+    }
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
+fn set_native_window_theme(_id: window::Id, _dark: bool) -> Task<Message> {
+    Task::none()
+}
+
+#[cfg(windows)]
+fn apply_windows_titlebar_theme(hwnd: isize, dark: bool) {
+    #[link(name = "dwmapi")]
+    unsafe extern "system" {
+        fn DwmSetWindowAttribute(hwnd: isize, attribute: u32, value: *const i32, size: u32) -> i32;
+    }
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetActiveWindow() -> isize;
+        fn RedrawWindow(
+            window: isize,
+            update_rect: *const std::ffi::c_void,
+            update_region: isize,
+            flags: u32,
+        ) -> i32;
+        fn SendMessageW(window: isize, msg: u32, wparam: usize, lparam: isize) -> isize;
+        fn SetWindowPos(
+            window: isize,
+            insert_after: isize,
+            x: i32,
+            y: i32,
+            width: i32,
+            height: i32,
+            flags: u32,
+        ) -> i32;
+    }
+
+    const DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1: u32 = 19;
+    const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+    const SWP_NOSIZE: u32 = 0x0001;
+    const SWP_NOMOVE: u32 = 0x0002;
+    const SWP_NOZORDER: u32 = 0x0004;
+    const SWP_NOACTIVATE: u32 = 0x0010;
+    const SWP_FRAMECHANGED: u32 = 0x0020;
+    const RDW_INVALIDATE: u32 = 0x0001;
+    const RDW_UPDATENOW: u32 = 0x0100;
+    const RDW_FRAME: u32 = 0x0400;
+    const WM_NCACTIVATE: u32 = 0x0086;
+
+    let enabled = i32::from(dark);
+    let size = std::mem::size_of::<i32>() as u32;
+    unsafe {
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &enabled, size);
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1,
+            &enabled,
+            size,
+        );
+        SetWindowPos(
+            hwnd,
+            0,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+        RedrawWindow(
+            hwnd,
+            std::ptr::null(),
+            0,
+            RDW_FRAME | RDW_INVALIDATE | RDW_UPDATENOW,
+        );
+        if GetActiveWindow() == hwnd {
+            SendMessageW(hwnd, WM_NCACTIVATE, 0, 0);
+            SendMessageW(hwnd, WM_NCACTIVATE, 1, 0);
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -12140,6 +9803,10 @@ fn movable_popup_extended_style(style: isize) -> isize {
 fn configure_native_popup(window: &dyn window::Window, position: Point) {
     use window::raw_window_handle::RawWindowHandle;
 
+    #[link(name = "dwmapi")]
+    unsafe extern "system" {
+        fn DwmSetWindowAttribute(hwnd: isize, attribute: u32, value: *const i32, size: u32) -> i32;
+    }
     #[link(name = "user32")]
     unsafe extern "system" {
         fn GetWindowLongPtrW(window: isize, index: i32) -> isize;
@@ -12163,6 +9830,8 @@ fn configure_native_popup(window: &dyn window::Window, position: Point) {
         return;
     };
     let window = handle.hwnd.get();
+    const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+    const DWMWCP_ROUND: i32 = 2;
     const GWL_EXSTYLE: i32 = -20;
     const HWND_TOPMOST: isize = -1;
     const SWP_NOSIZE: u32 = 0x0001;
@@ -12175,6 +9844,13 @@ fn configure_native_popup(window: &dyn window::Window, position: Point) {
     unsafe {
         let style = GetWindowLongPtrW(window, GWL_EXSTYLE);
         SetWindowLongPtrW(window, GWL_EXSTYLE, movable_popup_extended_style(style));
+        let corner = DWMWCP_ROUND;
+        let _ = DwmSetWindowAttribute(
+            window,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &corner,
+            std::mem::size_of::<i32>() as u32,
+        );
         SetWindowPos(
             window,
             HWND_TOPMOST,
@@ -12188,18 +9864,37 @@ fn configure_native_popup(window: &dyn window::Window, position: Point) {
     }
 }
 
+fn open_observed_mount(
+    service: &MountService,
+    id: &str,
+    locale: Locale,
+) -> (MountObservation, Result<(), String>) {
+    let observation = service.observe(id).map_err(|error| error.to_string());
+    let result = match &observation {
+        Ok((MountStatus::Mounted, Some(path))) => open_path(path, locale),
+        Ok(_) => Err(match locale {
+            Locale::English => "This mount is no longer available. Refresh or mount it again.",
+            Locale::Chinese => "此挂载当前不可用，请刷新或重新挂载。",
+        }
+        .into()),
+        Err(error) => Err(error.clone()),
+    };
+    (observation, result)
+}
+
 fn open_path(path: &Path, locale: Locale) -> Result<(), String> {
+    let path = mountpoint_open_path(path, cfg!(windows));
     let mut command = if cfg!(windows) {
         let mut command = Command::new("explorer.exe");
-        command.arg(path);
+        command.arg(&path);
         command
     } else if cfg!(target_os = "macos") {
         let mut command = Command::new("open");
-        command.arg(path);
+        command.arg(&path);
         command
     } else {
         let mut command = Command::new("xdg-open");
-        command.arg(path);
+        command.arg(&path);
         command
     };
     let child = command.spawn().map_err(|error| match locale {
@@ -12209,10 +9904,16 @@ fn open_path(path: &Path, locale: Locale) -> Result<(), String> {
     #[cfg(not(windows))]
     {
         let mut child = child;
-        child.wait().map_err(|error| match locale {
+        let status = child.wait().map_err(|error| match locale {
             Locale::English => format!("Could not finish opening {}: {error}", path.display()),
             Locale::Chinese => format!("无法完成打开 {}：{error}", path.display()),
         })?;
+        if !status.success() {
+            return Err(match locale {
+                Locale::English => format!("Could not open {} ({status}).", path.display()),
+                Locale::Chinese => format!("无法打开 {}（{status}）。", path.display()),
+            });
+        }
     }
     #[cfg(windows)]
     drop(child);
@@ -12229,26 +9930,24 @@ fn remote_path_control<'a>(
 ) -> Element<'a, Message> {
     let (remote_base, remote_suffix) = split_remote_path(value);
     column![
-        text(locale.text(TextKey::RemotePath)).size(13),
+        text(locale.text(TextKey::RemotePath))
+            .size(12)
+            .style(ui::theme::text_secondary),
         row![
             pick_list(
                 vec!["$HOME".to_owned(), "/".to_owned()],
                 Some(remote_base),
                 on_base,
             )
-            .style(move |theme, status| connection_pick_list_style(theme, status, locked))
-            .width(Length::Fixed(120.0)),
+            .style(move |theme, status| ui::theme::pick_list_style(theme, status, locked))
+            .width(Length::Fixed(108.0)),
             text_input("projects/data", &remote_suffix)
                 .id(field_id)
                 .on_input_maybe((!locked).then_some(on_suffix))
+                .style(ui::theme::input)
                 .width(Fill),
         ]
         .spacing(8),
-        text(match locale {
-            Locale::English => "Leave blank to use the selected root directory.",
-            Locale::Chinese => "留空使用左侧选中的根目录。",
-        })
-        .size(12),
     ]
     .spacing(5)
     .width(Fill)
@@ -12275,6 +9974,130 @@ fn preflight_changed_mappings(previous: &ServerConfig, next: &ServerConfig) -> R
 #[cfg(test)]
 mod localization_tests {
     use super::*;
+
+    #[test]
+    fn mapping_status_observations_do_not_revive_unmounted_or_busy_siblings() {
+        let mut observations = HashMap::from([
+            (
+                "first".into(),
+                Ok((MountStatus::Mounted, Some(PathBuf::from("Z:")))),
+            ),
+            (
+                "second".into(),
+                Ok((MountStatus::Mounted, Some(PathBuf::from("Y:")))),
+            ),
+        ]);
+        let mut pending = HashMap::new();
+        let mut sequence = 0;
+        let busy = HashSet::new();
+        let stale = begin_mount_read("second", &mut sequence, &mut pending);
+        pending.remove("second");
+        observations.insert("second".into(), Ok((MountStatus::Unmounted, None)));
+        assert!(
+            accept_mount_observation(
+                "second",
+                stale,
+                Ok((MountStatus::Mounted, Some(PathBuf::from("Y:")))),
+                &busy,
+                &mut pending,
+                &mut observations
+            )
+            .is_none()
+        );
+        assert_eq!(observations["second"], Ok((MountStatus::Unmounted, None)));
+        let current = begin_mount_read("second", &mut sequence, &mut pending);
+        assert_eq!(
+            accept_mount_observation(
+                "second",
+                current,
+                Ok((MountStatus::Stale, None)),
+                &busy,
+                &mut pending,
+                &mut observations
+            ),
+            Some(Ok(MountStatus::Stale))
+        );
+        assert_eq!(observations["second"], Ok((MountStatus::Stale, None)));
+        assert_eq!(
+            observations["first"],
+            Ok((MountStatus::Mounted, Some(PathBuf::from("Z:"))))
+        );
+        let current = begin_mount_read("second", &mut sequence, &mut pending);
+        assert!(
+            accept_mount_observation(
+                "second",
+                current,
+                Ok((MountStatus::Mounted, None)),
+                &HashSet::from(["second".into()]),
+                &mut pending,
+                &mut observations
+            )
+            .is_none()
+        );
+        let current = begin_mount_read("first", &mut sequence, &mut pending);
+        assert!(
+            accept_mount_observation(
+                "first",
+                current,
+                Err("read unavailable".into()),
+                &busy,
+                &mut pending,
+                &mut observations
+            )
+            .unwrap()
+            .is_err()
+        );
+        assert!(observations["first"].is_err());
+    }
+
+    #[test]
+    fn mapping_buttons_keep_their_explicit_intent_and_windows_open_uses_a_root() {
+        for status in [MountStatus::Mounted, MountStatus::Starting] {
+            let (label, action) =
+                mount_button_action("second", status, false, false, Locale::English);
+            assert_eq!(label, Locale::English.text(TextKey::Unmount));
+            assert!(
+                matches!(action,Message::MountRequested(id,MountOperation::Unmount) if id=="second")
+            );
+        }
+        let (label, action) =
+            mount_button_action("second", MountStatus::Mounted, false, true, Locale::English);
+        assert_eq!(label, "Check status");
+        assert!(matches!(action, Message::CheckMount(_)));
+        assert_eq!(
+            connection_status_label(Locale::English, MountStatus::Unmounted, Some((1, 2)), false),
+            "Partially mounted (1/2)"
+        );
+        assert_eq!(
+            mountpoint_open_path(Path::new("Y:"), true),
+            PathBuf::from("Y:\\")
+        );
+        assert_eq!(
+            mountpoint_open_path(Path::new("Y:\\folder"), true),
+            PathBuf::from("Y:\\folder")
+        );
+    }
+
+    #[test]
+    fn opening_a_mapping_requires_a_fresh_mounted_observation() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = AppPaths {
+            config_dir: temp.path().join("config"),
+            cache_dir: temp.path().join("cache"),
+            state_dir: temp.path().join("state"),
+            data_dir: temp.path().join("data"),
+        };
+        let server = ServerConfig {
+            id: "missing-mount".into(),
+            ..ServerConfig::default()
+        };
+        storage::save_servers(&paths, std::slice::from_ref(&server)).unwrap();
+        let service = MountService::new(paths.clone(), application_root());
+        let (observation, result) = open_observed_mount(&service, &server.id, Locale::English);
+        assert_eq!(observation, Ok((MountStatus::Unmounted, None)));
+        assert!(result.unwrap_err().contains("no longer available"));
+        assert!(run_headless(&paths, AppCommand::Open { id: server.id }).is_err());
+    }
 
     #[test]
     fn interactive_updates_require_completed_unmount_and_no_pending_login() {
@@ -12589,50 +10412,6 @@ mod localization_tests {
     }
 
     #[test]
-    fn credential_migration_diagnostics_include_only_presence_state() {
-        let server = ServerConfig {
-            id: "alpha".into(),
-            password_obscured: "password-secret-sentinel".into(),
-            key_pass_credential: "credential-secret-sentinel".into(),
-            ..ServerConfig::default()
-        };
-        let summary = credential_presence_summary("before", &[server]);
-        assert!(summary.contains("password_obscured=true"));
-        assert!(summary.contains("password_reference=false"));
-        assert!(summary.contains("key_pass_reference=true"));
-        assert!(!summary.contains("password-secret-sentinel"));
-        assert!(!summary.contains("credential-secret-sentinel"));
-    }
-
-    #[test]
-    fn system_secret_replacement_retains_the_obscured_compatibility_copy() {
-        let mut server = ServerConfig {
-            password_obscured: "obscured-password".into(),
-            key_pass_obscured: "obscured-passphrase".into(),
-            ..ServerConfig::default()
-        };
-        PreparedSecret {
-            kind: CredentialKind::Password,
-            obscured: Some("obscured-password".into()),
-            credential: Some("password-reference".into()),
-            change: None,
-        }
-        .apply(&mut server);
-        PreparedSecret {
-            kind: CredentialKind::KeyPassphrase,
-            obscured: Some("obscured-passphrase".into()),
-            credential: Some("passphrase-reference".into()),
-            change: None,
-        }
-        .apply(&mut server);
-
-        assert_eq!(server.password_obscured, "obscured-password");
-        assert_eq!(server.key_pass_obscured, "obscured-passphrase");
-        assert_eq!(server.password_credential, "password-reference");
-        assert_eq!(server.key_pass_credential, "passphrase-reference");
-    }
-
-    #[test]
     fn windows_allows_resolved_config_profiles_to_use_interactive_transport() {
         assert!(ConnectionMethod::ALL.contains(&ConnectionMethod::Interactive));
     }
@@ -12687,34 +10466,13 @@ mod localization_tests {
     }
 
     #[test]
-    fn managed_profile_rollback_restores_the_previous_contents() {
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("alpha.conf");
-        fs::write(&path, b"old profile").unwrap();
-        let prepared = ServerConfig {
-            ssh_config_managed: true,
-            managed_ssh_config_path: path.display().to_string(),
-            ..ServerConfig::default()
-        };
-        let snapshot = ManagedProfileSnapshot {
-            path: path.clone(),
-            content: Some(b"old profile".to_vec()),
-        };
-        fs::write(&path, b"new profile").unwrap();
-
-        rollback_prepared_managed_profile(&prepared, Some(&snapshot)).unwrap();
-
-        assert_eq!(fs::read(path).unwrap(), b"old profile");
-    }
-
-    #[test]
     fn shared_transfer_popup_expands_and_summarizes_all_connections() {
         let compact = transfer_popup_size(false);
         let expanded = transfer_popup_size(true);
         assert!(expanded.width > compact.width);
         assert!(expanded.height > compact.height);
         let settings = transfer_window_settings();
-        assert!(settings.decorations);
+        assert!(!settings.decorations);
         assert!(!settings.resizable);
 
         let totals = TransferTotals {
@@ -12727,11 +10485,11 @@ mod localization_tests {
         };
         assert_eq!(
             popup_transfer_summary(Locale::English, &totals, 2),
-            "3 file(s) pending - 100 B of 400 B uploaded"
+            "Writing back 3 file(s) · 100 B / 400 B"
         );
         assert_eq!(
             popup_transfer_summary(Locale::Chinese, &totals, 2),
-            "3 个文件待传 - 已上传 100 B / 400 B"
+            "正在写回 3 个文件 · 100 B / 400 B"
         );
     }
 
@@ -12790,11 +10548,14 @@ mod localization_tests {
         };
         assert_eq!(
             capacity_progress_state(Some(&lustre_capacity), false, Locale::English),
-            (40.0, "Capacity: 40.0 MiB / 100.0 MiB used (40%)".into())
+            (
+                40.0,
+                "Quota snapshot: 40.0 MiB / 100.0 MiB used (40%)".into()
+            )
         );
         assert_eq!(
             capacity_progress_state(Some(&lustre_capacity), false, Locale::Chinese),
-            (40.0, "容量：已用 40.0 MiB / 100.0 MiB（40%）".into())
+            (40.0, "配额快照：已用 40.0 MiB / 100.0 MiB（40%）".into())
         );
         assert_eq!(
             capacity_soft_limit_help(Some(&lustre_capacity), Locale::English),
@@ -12855,8 +10616,7 @@ mod localization_tests {
         }
 
         let mut history = TransferProgressHistory::default();
-        let first =
-            App::smooth_transfer_snapshot_with_history(&mut history, snapshot("first.bin", 100, 1));
+        let first = TransferProgressHistory::smooth(&mut history, snapshot("first.bin", 100, 1));
         assert_eq!(
             (
                 first.queued_bytes,
@@ -12866,8 +10626,7 @@ mod localization_tests {
             (100, 100, 100.0)
         );
 
-        let second =
-            App::smooth_transfer_snapshot_with_history(&mut history, snapshot("second.bin", 0, 1));
+        let second = TransferProgressHistory::smooth(&mut history, snapshot("second.bin", 0, 1));
         assert_eq!(second.queued_bytes, 200);
         assert_eq!(second.transferred_bytes, 100);
         assert_eq!(second.percentage, 50.0);
@@ -12935,11 +10694,14 @@ mod localization_tests {
     }
 
     #[test]
-    fn transfer_error_requires_three_consecutive_failures() {
-        assert!(!transfer_failure_is_visible(1));
-        assert!(!transfer_failure_is_visible(2));
-        assert!(transfer_failure_is_visible(3));
-        assert!(transfer_failure_is_visible(u8::MAX));
+    fn transfer_error_display_is_debounced_but_validity_is_not() {
+        let mut state = mount_feedback::TransferState::default();
+        for failure in 1..=4 {
+            assert_eq!(state.fail("timeout".into()), failure == 3);
+            assert_eq!(state.visible_error().is_some(), failure >= 3);
+            assert!(state.current().is_none());
+            assert!(!state.synced());
+        }
     }
 
     #[test]
@@ -13385,15 +11147,15 @@ mod localization_tests {
 
         let followed_light =
             application_theme(AppearanceMode::System, AccentColor::Amber, false).palette();
-        assert_eq!(followed_light.background, Palette::LIGHT.background);
+        assert_eq!(followed_light.background, ui::theme::LIGHT_WINDOW_BG);
 
         for accent in AccentColor::ALL {
             for mode in [AppearanceMode::Light, AppearanceMode::Dark] {
                 let palette = application_theme(mode, accent, false).palette();
                 let expected_background = if mode == AppearanceMode::Light {
-                    Palette::LIGHT.background
+                    ui::theme::LIGHT_WINDOW_BG
                 } else {
-                    Palette::DARK.background
+                    ui::theme::DARK_WINDOW_BG
                 };
                 assert_eq!(palette.background, expected_background);
                 assert!(contrast_ratio(palette.text, palette.background) >= 4.5);
@@ -13719,7 +11481,7 @@ mod localization_tests {
     }
 
     #[test]
-    fn structured_remote_path_keeps_incomplete_input_until_save() {
+    fn structured_remote_path_preserves_native_names_through_save() {
         let suffix = "  project\\data set/  ";
         let relative = compose_remote_path("$HOME", suffix);
         let (_, editable_suffix) = split_remote_path(&relative);
@@ -13736,14 +11498,11 @@ mod localization_tests {
         draft.auth = AuthMethod::Password;
         draft.password = "test-password".into();
         draft.remote_path = relative;
-        assert_eq!(
-            draft.validate(&[]).unwrap().server.remote_path,
-            "project/data set"
-        );
+        assert_eq!(draft.validate(&[]).unwrap().server.remote_path, suffix);
         draft.remote_path = compose_remote_path("/", "srv\\data set/");
         assert_eq!(
             draft.validate(&[]).unwrap().server.remote_path,
-            "/srv/data set"
+            r"/srv\data set"
         );
     }
 
@@ -13898,70 +11657,6 @@ mod localization_tests {
             }
             .allows_save()
         );
-    }
-
-    #[test]
-    fn mountpoint_preflight_coalesces_typing_until_the_latest_debounce_finishes() {
-        let mut queue = MountpointPreflightQueue::default();
-        let first = queue.replace(Some("/mount/a".into()));
-        let latest = queue.replace(Some("/mount/abc".into()));
-        queue.mark_ready(first);
-        assert!(queue.take_ready().is_none());
-        queue.mark_ready(latest);
-        let request = queue.take_ready().unwrap();
-        assert_eq!(request.value, "/mount/abc");
-        assert_eq!(request.generation, latest);
-        assert!(queue.take_ready().is_none());
-    }
-
-    #[test]
-    fn mountpoint_preflight_limits_slow_probes_and_discards_intermediate_paths() {
-        let mut queue = MountpointPreflightQueue::default();
-        let slow = queue.replace(Some("/slow-network/mount".into()));
-        queue.mark_ready(slow);
-        assert!(queue.take_ready().is_some());
-        let intermediate = queue.replace(Some("/local/m".into()));
-        queue.mark_ready(intermediate);
-        assert!(queue.take_ready().is_none());
-        let latest = queue.replace(Some("/local/mount".into()));
-        queue.mark_ready(latest);
-        assert!(queue.take_ready().is_none());
-
-        queue.finish(slow);
-        let request = queue.take_ready().unwrap();
-        assert_eq!(request.value, "/local/mount");
-        assert_eq!(request.generation, latest);
-        // A delayed or duplicate completion must not release a newer probe.
-        queue.finish(slow);
-        assert_eq!(queue.in_flight, Some(latest));
-    }
-
-    #[test]
-    fn mountpoint_preflight_cancel_and_reopen_same_path_preserves_single_worker() {
-        let mut queue = MountpointPreflightQueue::default();
-        let old = queue.replace(Some("/mount".into()));
-        queue.mark_ready(old);
-        assert!(queue.take_ready().is_some());
-
-        // Cancel, clearing the field, and choosing Auto all invalidate pending
-        // work without freeing the still-running filesystem probe's slot.
-        queue.replace(None);
-        queue.mark_ready(old);
-        assert!(queue.take_ready().is_none());
-        queue.replace(Some("/different".into()));
-        let reopened = queue.replace(Some("/mount".into()));
-        queue.mark_ready(reopened);
-        assert!(queue.take_ready().is_none());
-        assert!(!mountpoint_preflight_result_is_current(
-            old,
-            queue.generation,
-            "/mount",
-            Some("/mount"),
-        ));
-        queue.finish(old);
-        let request = queue.take_ready().unwrap();
-        assert_eq!(request.generation, reopened);
-        assert_eq!(request.value, "/mount");
     }
 
     #[test]
@@ -14197,14 +11892,24 @@ mod localization_tests {
             out_of_space: false,
             synced: true,
         };
-        assert!(unmount_needs_confirmation(Some(&synced), false, 1));
-        assert!(!unmount_needs_confirmation(Some(&synced), false, 2));
-        assert!(unmount_needs_confirmation(Some(&synced), true, 2));
-        assert!(unmount_needs_confirmation(None, false, 2));
-        let mut pending = synced.clone();
+        let mut state = mount_feedback::TransferState::default();
+        assert!(!state.synced());
+        state.update(synced.clone());
+        assert!(!state.synced());
+        state.update(synced.clone());
+        assert!(state.synced());
+        state.fail("timeout".into());
+        assert!(!state.synced());
+        assert!(state.current().is_none());
+        state.update(synced.clone());
+        assert!(!state.synced());
+        state.update(synced.clone());
+        assert!(state.synced());
+        let mut pending = synced;
         pending.synced = false;
         pending.queued = 1;
-        assert!(unmount_needs_confirmation(Some(&pending), false, 2));
+        state.update(pending);
+        assert!(!state.synced());
     }
 
     #[test]
