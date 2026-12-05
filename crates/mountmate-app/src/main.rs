@@ -2396,7 +2396,10 @@ impl App {
             } => {
                 let mut errors = Vec::new();
                 let mut unmounted = Vec::new();
+                let mut unreadable = Vec::new();
+                let mut recovered = false;
                 for (id, request, result) in results {
+                    let was_unavailable = self.mount_status_unavailable(&id);
                     let Some(result) = accept_mount_observation(
                         &id,
                         request,
@@ -2411,9 +2414,12 @@ impl App {
                         Ok(status) => {
                             if matches!(status, MountStatus::Unmounted | MountStatus::Stale) {
                                 unmounted.push(id);
+                            } else if was_unavailable && status == MountStatus::Mounted {
+                                recovered = true;
                             }
                         }
                         Err(error) => {
+                            unreadable.push(id);
                             errors.push(error);
                         }
                     }
@@ -2448,6 +2454,14 @@ impl App {
                     .iter()
                     .map(|id| self.clear_mount_feedback(id))
                     .collect();
+                tasks.extend(
+                    unreadable
+                        .iter()
+                        .map(|id| self.invalidate_unreadable_mount_feedback(id)),
+                );
+                if recovered {
+                    tasks.push(self.transfer_task());
+                }
                 tasks.push(self.capacity_task());
                 tasks.push(set_native_global_progress(
                     self.main_window,
@@ -2481,6 +2495,9 @@ impl App {
                 self.capacity_refreshing = false;
                 let mut recheck = Vec::new();
                 for (request, result) in results {
+                    if self.mount_status_unavailable(&request.id) {
+                        continue;
+                    }
                     let Some(state) = self.mount_feedback.accept(&request) else {
                         continue;
                     };
@@ -2515,6 +2532,9 @@ impl App {
                 let mut notifications = Vec::new();
                 let mut recheck = Vec::new();
                 for (request, result) in results {
+                    if self.mount_status_unavailable(&request.id) {
+                        continue;
+                    }
                     let Some(state) = self.mount_feedback.accept(&request) else {
                         continue;
                     };
@@ -4688,7 +4708,8 @@ impl App {
                 observation,
                 result,
             } => {
-                let Some(_) = accept_mount_observation(
+                let was_unavailable = self.mount_status_unavailable(&id);
+                let Some(observation) = accept_mount_observation(
                     &id,
                     request,
                     observation,
@@ -4706,12 +4727,14 @@ impl App {
                     }
                     Err(error) => self.status = self.program_log.error(error),
                 }
-                if matches!(
-                    self.mount_status(&id),
-                    Some(MountStatus::Unmounted | MountStatus::Stale)
-                ) {
-                    return self.clear_mount_feedback(&id);
-                }
+                return match observation {
+                    Ok(MountStatus::Unmounted | MountStatus::Stale) => {
+                        self.clear_mount_feedback(&id)
+                    }
+                    Ok(MountStatus::Mounted) if was_unavailable => self.transfer_task(),
+                    Err(_) => self.invalidate_unreadable_mount_feedback(&id),
+                    _ => Task::none(),
+                };
             }
             Message::Edit(id) => {
                 if self.connection_list_saving || self.editor_saving {
@@ -6300,6 +6323,12 @@ impl App {
         self.confirmed_unmounts.remove(server_id);
         self.mount_feedback.forget(server_id);
         self.notification_tracker.forget(server_id);
+        self.reconcile_transfer_popups()
+    }
+
+    fn invalidate_unreadable_mount_feedback(&mut self, server_id: &str) -> Task<Message> {
+        self.confirmed_unmounts.remove(server_id);
+        self.mount_feedback.forget(server_id);
         self.reconcile_transfer_popups()
     }
 

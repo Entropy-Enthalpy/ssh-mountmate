@@ -538,6 +538,16 @@ async fn reorder_preserves_original_order_on_reentry_and_mode_switch() {
     assert!(app.reorder_original.is_none());
 }
 
+fn deliver_mount_observation(app: &mut App, id: &str, observation: MountObservation) {
+    let request = begin_mount_read(id, &mut app.next_status_read, &mut app.status_reads);
+    drop(app.update(Message::StatusesLoaded {
+        policy: StatusPublishPolicy::Silent,
+        generation: None,
+        expected_status: None,
+        results: vec![(id.to_owned(), request, observation)],
+    }));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn transfer_overview_never_reports_all_synced_when_another_mount_status_is_unreadable() {
     const SECOND_ID: &str = "unreadable-mount";
@@ -557,11 +567,9 @@ async fn transfer_overview_never_reports_all_synced_when_another_mount_status_is
     synced_twice(&mut app);
 
     // Target B was actively writing back, then its mount status probe failed.
-    app.mount_observations
-        .insert(SECOND_ID.into(), Ok((MountStatus::Mounted, None)));
+    deliver_mount_observation(&mut app, SECOND_ID, Ok((MountStatus::Mounted, None)));
     observe_target(&mut app, SECOND_ID, Ok(snapshot(false)));
-    app.mount_observations
-        .insert(SECOND_ID.into(), Err("probe failed".into()));
+    deliver_mount_observation(&mut app, SECOND_ID, Err("probe failed".into()));
 
     assert_eq!(app.pending_transfer_counts(), (0, 1));
     let overview = ui::transfers::mount_transfer_overview(&app);
@@ -576,15 +584,18 @@ async fn transfer_overview_never_reports_all_synced_when_another_mount_status_is
         locale.text(TextKey::AllCloudSynced)
     );
 
-    // Even if Target B previously confirmed synced, an unreadable mount status stays unknown.
-    app.mount_observations
-        .insert(SECOND_ID.into(), Ok((MountStatus::Mounted, None)));
+    // Even if Target B previously confirmed synced, entering unreadable status invalidates
+    // prior sync confirmation and rejects late in-flight replies from the old generation.
+    deliver_mount_observation(&mut app, SECOND_ID, Ok((MountStatus::Mounted, None)));
     observe_target(&mut app, SECOND_ID, Ok(snapshot(true)));
     observe_target(&mut app, SECOND_ID, Ok(snapshot(true)));
     assert!(ui::transfers::mount_transfer_overview(&app).all_confirmed_synced());
+    assert!(app.mount_feedback.synced(SECOND_ID));
 
-    app.mount_observations
-        .insert(SECOND_ID.into(), Err("probe failed".into()));
+    let stale_in_flight = app.mount_feedback.start_read(SECOND_ID);
+    deliver_mount_observation(&mut app, SECOND_ID, Err("probe failed".into()));
+
+    assert!(!app.mount_feedback.synced(SECOND_ID));
     let stale_unreadable = ui::transfers::mount_transfer_overview(&app);
     assert_eq!(stale_unreadable.unavailable_count, 1);
     assert!(!stale_unreadable.all_confirmed_synced());
@@ -593,9 +604,53 @@ async fn transfer_overview_never_reports_all_synced_when_another_mount_status_is
         locale.text(TextKey::AllCloudSynced)
     );
 
-    // Recovering Target B's mount status restores confirmed all-synced summary.
-    app.mount_observations
-        .insert(SECOND_ID.into(), Ok((MountStatus::Mounted, None)));
+    // A late reply from before the unreadable period must not restore sync while unreadable.
+    drop(app.update(Message::TransfersLoaded(vec![(
+        stale_in_flight.clone(),
+        Ok(snapshot(true)),
+    )])));
+    assert!(!app.mount_feedback.synced(SECOND_ID));
+    assert!(!ui::transfers::mount_transfer_overview(&app).all_confirmed_synced());
+
+    // Recovering to Mounted must stay unconfirmed until two fresh consecutive idle polls pass,
+    // and must keep rejecting the old in-flight reply even after a new poll generation starts.
+    deliver_mount_observation(&mut app, SECOND_ID, Ok((MountStatus::Mounted, None)));
+    assert!(!app.mount_feedback.synced(SECOND_ID));
+    let just_recovered = ui::transfers::mount_transfer_overview(&app);
+    assert_eq!(just_recovered.checking_count, 1);
+    assert!(!just_recovered.all_confirmed_synced());
+    assert_ne!(
+        ui::transfers::center_overview_summary(&just_recovered, locale),
+        locale.text(TextKey::AllCloudSynced)
+    );
+
+    drop(app.start_mount_operation(SECOND_ID.into(), MountOperation::Unmount));
+    assert!(
+        !app.busy.contains(SECOND_ID),
+        "Recovery without fresh idle polls must prompt before unmount"
+    );
+
+    drop(app.update(Message::TransfersLoaded(vec![(
+        stale_in_flight,
+        Ok(snapshot(true)),
+    )])));
+    assert!(!app.mount_feedback.synced(SECOND_ID));
+    assert!(!ui::transfers::mount_transfer_overview(&app).all_confirmed_synced());
+
+    // First fresh idle poll after recovery still awaits confirmation.
+    observe_target(&mut app, SECOND_ID, Ok(snapshot(true)));
+    assert!(!app.mount_feedback.synced(SECOND_ID));
+    let after_one_fresh = ui::transfers::mount_transfer_overview(&app);
+    assert_eq!(after_one_fresh.awaiting_confirmation_count, 1);
+    assert!(!after_one_fresh.all_confirmed_synced());
+    assert_ne!(
+        ui::transfers::center_overview_summary(&after_one_fresh, locale),
+        locale.text(TextKey::AllCloudSynced)
+    );
+
+    // Second consecutive fresh idle poll rebuilds confirmed all-synced state.
+    observe_target(&mut app, SECOND_ID, Ok(snapshot(true)));
+    assert!(app.mount_feedback.synced(SECOND_ID));
     let recovered = ui::transfers::mount_transfer_overview(&app);
     assert!(recovered.all_confirmed_synced());
     assert!(!recovered.should_show_capsule());
