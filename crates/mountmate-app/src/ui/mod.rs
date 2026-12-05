@@ -103,14 +103,8 @@ pub(crate) enum UiMessage {
     ToggleSearch,
     ClearConnectionFilters,
     ToggleRowMenu(String),
-    MainCursorMoved {
-        window: window::Id,
-        y: f32,
-    },
-    MainWindowResized {
-        window: window::Id,
-        height: f32,
-    },
+    MainCursorMoved { window: window::Id, y: f32 },
+    MainWindowResized { window: window::Id, height: f32 },
     DragTransferPopup(window::Id),
     ToggleEditorAdvanced,
     SelectSettingsSection(SettingsSection),

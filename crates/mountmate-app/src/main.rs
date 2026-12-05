@@ -9557,7 +9557,82 @@ fn set_native_window_theme(id: window::Id, dark: bool) -> Task<Message> {
     .discard()
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn set_native_window_theme(id: window::Id, dark: bool) -> Task<Message> {
+    use window::raw_window_handle::RawWindowHandle;
+
+    window::run(id, move |window| {
+        let Ok(handle) = window.window_handle() else {
+            return;
+        };
+        let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
+            return;
+        };
+        apply_macos_titlebar_theme(handle.ns_view.as_ptr(), dark);
+    })
+    .discard()
+}
+
+#[cfg(target_os = "macos")]
+fn apply_macos_titlebar_theme(ns_view: *mut std::ffi::c_void, dark: bool) {
+    use std::ffi::{c_char, c_void};
+
+    #[link(name = "objc")]
+    unsafe extern "C" {
+        fn objc_getClass(name: *const c_char) -> *mut c_void;
+        fn sel_registerName(name: *const c_char) -> *const c_void;
+        fn objc_msgSend();
+    }
+
+    type MsgSend0 = unsafe extern "C" fn(*mut c_void, *const c_void) -> *mut c_void;
+    type MsgSend1 = unsafe extern "C" fn(*mut c_void, *const c_void, *mut c_void) -> *mut c_void;
+    type MsgSendCStr =
+        unsafe extern "C" fn(*mut c_void, *const c_void, *const c_char) -> *mut c_void;
+    type MsgSendVoid1 = unsafe extern "C" fn(*mut c_void, *const c_void, *mut c_void);
+
+    let appearance_name = if dark {
+        c"NSAppearanceNameDarkAqua"
+    } else {
+        c"NSAppearanceNameAqua"
+    };
+
+    unsafe {
+        let send: unsafe extern "C" fn() = objc_msgSend;
+        let send_0 = std::mem::transmute::<unsafe extern "C" fn(), MsgSend0>(send);
+        let send_1 = std::mem::transmute::<unsafe extern "C" fn(), MsgSend1>(send);
+        let send_cstr = std::mem::transmute::<unsafe extern "C" fn(), MsgSendCStr>(send);
+        let send_void = std::mem::transmute::<unsafe extern "C" fn(), MsgSendVoid1>(send);
+
+        let ns_window = send_0(ns_view, sel_registerName(c"window".as_ptr()));
+        if ns_window.is_null() {
+            return;
+        }
+        let ns_string_cls = objc_getClass(c"NSString".as_ptr());
+        let ns_appearance_cls = objc_getClass(c"NSAppearance".as_ptr());
+        if ns_string_cls.is_null() || ns_appearance_cls.is_null() {
+            return;
+        }
+        let ns_name = send_cstr(
+            ns_string_cls,
+            sel_registerName(c"stringWithUTF8String:".as_ptr()),
+            appearance_name.as_ptr(),
+        );
+        if ns_name.is_null() {
+            return;
+        }
+        let appearance = send_1(
+            ns_appearance_cls,
+            sel_registerName(c"appearanceNamed:".as_ptr()),
+            ns_name,
+        );
+        if appearance.is_null() {
+            return;
+        }
+        send_void(ns_window, sel_registerName(c"setAppearance:".as_ptr()), appearance);
+    }
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
 fn set_native_window_theme(_id: window::Id, _dark: bool) -> Task<Message> {
     Task::none()
 }
@@ -9620,7 +9695,12 @@ fn apply_windows_titlebar_theme(hwnd: isize, dark: bool) {
             0,
             SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
         );
-        RedrawWindow(hwnd, std::ptr::null(), 0, RDW_FRAME | RDW_INVALIDATE | RDW_UPDATENOW);
+        RedrawWindow(
+            hwnd,
+            std::ptr::null(),
+            0,
+            RDW_FRAME | RDW_INVALIDATE | RDW_UPDATENOW,
+        );
         if GetActiveWindow() == hwnd {
             SendMessageW(hwnd, WM_NCACTIVATE, 0, 0);
             SendMessageW(hwnd, WM_NCACTIVATE, 1, 0);

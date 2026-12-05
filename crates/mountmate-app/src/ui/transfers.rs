@@ -696,7 +696,10 @@ mod tests {
 
     #[test]
     fn compact_filename_keeps_short_names_and_ellipsizes_long_ones() {
-        assert_eq!(compact_filename("spectrum-series.bin", 26), "spectrum-series.bin");
+        assert_eq!(
+            compact_filename("spectrum-series.bin", 26),
+            "spectrum-series.bin"
+        );
         let long = "generated-ec4d041e-8d7f-404c-a87a-b1ea81b90c58.png";
         let compact = compact_filename(long, 26);
         assert_eq!(compact.chars().count(), 26);
