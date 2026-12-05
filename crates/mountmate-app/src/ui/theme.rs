@@ -44,6 +44,7 @@ pub(crate) struct SurfaceTokens {
     pub(crate) ink_secondary: Color,
     pub(crate) ink_muted: Color,
     pub(crate) accent: Color,
+    pub(crate) accent_fill: Color,
     pub(crate) accent_ink: Color,
     pub(crate) accent_soft: Color,
     pub(crate) success: Color,
@@ -111,7 +112,7 @@ pub(crate) fn font_mono_semibold() -> Font {
 pub(crate) fn accent_swatch_color(accent: AccentColor, dark: bool) -> Color {
     match (accent, dark) {
         (AccentColor::Blue | AccentColor::Custom, false) => Color::from_rgb8(0, 102, 204),
-        (AccentColor::Blue | AccentColor::Custom, true) => Color::from_rgb8(0, 113, 227),
+        (AccentColor::Blue | AccentColor::Custom, true) => Color::from_rgb8(41, 151, 255),
         (AccentColor::Green, false) => Color::from_rgb8(28, 128, 52),
         (AccentColor::Green, true) => Color::from_rgb8(48, 209, 88),
         (AccentColor::Amber, false) => Color::from_rgb8(178, 80, 0),
@@ -165,7 +166,8 @@ pub(crate) fn tokens(theme: &Theme) -> SurfaceTokens {
     let palette = theme.palette();
     let dark = palette.background.relative_luminance() < 0.5;
     let accent = palette.primary;
-    let accent_ink = contrasting_ink(accent);
+    let accent_fill = primary_fill_color(accent, dark);
+    let accent_ink = contrasting_ink(accent_fill);
     if dark {
         SurfaceTokens {
             dark: true,
@@ -181,6 +183,7 @@ pub(crate) fn tokens(theme: &Theme) -> SurfaceTokens {
             ink_secondary: DARK_INK_SECONDARY,
             ink_muted: DARK_INK_MUTED,
             accent,
+            accent_fill,
             accent_ink,
             accent_soft: with_alpha(accent, 0.18),
             success: DARK_SUCCESS,
@@ -203,6 +206,7 @@ pub(crate) fn tokens(theme: &Theme) -> SurfaceTokens {
             ink_secondary: LIGHT_INK_SECONDARY,
             ink_muted: LIGHT_INK_MUTED,
             accent,
+            accent_fill,
             accent_ink,
             accent_soft: with_alpha(accent, 0.12),
             success: LIGHT_SUCCESS,
@@ -210,6 +214,21 @@ pub(crate) fn tokens(theme: &Theme) -> SurfaceTokens {
             danger: LIGHT_DANGER,
             danger_soft: with_alpha(LIGHT_DANGER, 0.10),
         }
+    }
+}
+
+fn primary_fill_color(accent: Color, dark: bool) -> Color {
+    if !dark {
+        return accent;
+    }
+    let dark_blue = accent_swatch_color(AccentColor::Blue, true);
+    let is_dark_blue = (accent.r - dark_blue.r).abs() < 0.01
+        && (accent.g - dark_blue.g).abs() < 0.01
+        && (accent.b - dark_blue.b).abs() < 0.01;
+    if is_dark_blue {
+        Color::from_rgb8(0, 113, 227)
+    } else {
+        accent
     }
 }
 
@@ -251,16 +270,19 @@ fn shift_color(color: Color, delta: f32) -> Color {
 pub(crate) fn button_primary(theme: &Theme, status: button::Status) -> button::Style {
     let t = tokens(theme);
     let (bg, fg) = match status {
-        button::Status::Active => (t.accent, t.accent_ink),
+        button::Status::Active => (t.accent_fill, t.accent_ink),
         button::Status::Hovered => (
-            shift_color(t.accent, if t.dark { 0.06 } else { -0.05 }),
+            shift_color(t.accent_fill, if t.dark { 0.06 } else { -0.05 }),
             t.accent_ink,
         ),
         button::Status::Pressed => (
-            shift_color(t.accent, if t.dark { -0.06 } else { -0.10 }),
+            shift_color(t.accent_fill, if t.dark { -0.06 } else { -0.10 }),
             t.accent_ink,
         ),
-        button::Status::Disabled => (with_alpha(t.accent, 0.35), with_alpha(t.accent_ink, 0.7)),
+        button::Status::Disabled => (
+            with_alpha(t.accent_fill, 0.35),
+            with_alpha(t.accent_ink, 0.7),
+        ),
     };
     button::Style {
         background: Some(Background::Color(bg)),
