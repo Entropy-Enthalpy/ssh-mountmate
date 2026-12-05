@@ -8,7 +8,7 @@ use mountmate_core::connection::ConnectionSource;
 use super::UiMessage;
 use super::icons::{Icon, IconTone, icon};
 use super::theme::{self, ProgressTone, tokens};
-use crate::i18n::Locale;
+use crate::i18n::{Locale, TextKey};
 use crate::transfer_center::TransferTotals;
 use crate::{
     Message, capacity_soft_limit_help, format_bytes, inode_soft_limit_help, quota_usage_percent,
@@ -337,6 +337,7 @@ pub(crate) fn empty_state<'a>(locale: Locale, can_add: bool) -> Element<'a, Mess
         }
         Locale::Chinese => "在系统文件管理器中像本地文件夹一样直接打开与编辑远程目录。",
     };
+    let empty_note = locale.text(TextKey::NoSavedConnections);
     let cloud_cta = match locale {
         Locale::English => "Connect Research Cloud Drive (One-Click Sign-In)",
         Locale::Chinese => "连接科研云盘（一键登录）",
@@ -363,6 +364,7 @@ pub(crate) fn empty_state<'a>(locale: Locale, can_add: bool) -> Element<'a, Mess
             Space::new().height(6),
             text(headline).size(20).font(theme::font_semibold()),
             text(subtitle).size(13).style(theme::text_secondary),
+            text(empty_note).size(12).style(theme::text_muted),
             Space::new().height(10),
             row![
                 button(

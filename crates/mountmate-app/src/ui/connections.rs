@@ -337,10 +337,7 @@ fn top_overflow_popover<'a>(
         format!("{} ({active_transfers})", locale.text(TextKey::Transfers))
     };
 
-    let sort_header = match locale {
-        Locale::English => "Sort by",
-        Locale::Chinese => "排序方式",
-    };
+    let sort_header = locale.text(TextKey::SortConnections);
 
     let mut sort_pills = row![].spacing(4).align_y(Center);
     for sort in ConnectionSort::ALL {
@@ -458,7 +455,6 @@ fn top_overflow_popover<'a>(
             .width(Length::Fixed(236.0))
             .style(theme::popover_menu),
     )
-    .into()
 }
 
 fn mode_banner<'a>(app: &'a App, locale: Locale) -> Option<Element<'a, Message>> {

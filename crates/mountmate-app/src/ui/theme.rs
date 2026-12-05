@@ -25,9 +25,9 @@ const DARK_INK_MUTED: Color = Color::from_rgb(122.0 / 255.0, 122.0 / 255.0, 128.
 const LIGHT_SUCCESS: Color = Color::from_rgb(28.0 / 255.0, 128.0 / 255.0, 52.0 / 255.0);
 const DARK_SUCCESS: Color = Color::from_rgb(48.0 / 255.0, 209.0 / 255.0, 88.0 / 255.0);
 const LIGHT_WARNING: Color = Color::from_rgb(178.0 / 255.0, 80.0 / 255.0, 0.0);
-const DARK_WARNING: Color = Color::from_rgb(255.0 / 255.0, 159.0 / 255.0, 10.0 / 255.0);
+const DARK_WARNING: Color = Color::from_rgb(1.0, 159.0 / 255.0, 10.0 / 255.0);
 const LIGHT_DANGER: Color = Color::from_rgb(215.0 / 255.0, 0.0, 21.0 / 255.0);
-const DARK_DANGER: Color = Color::from_rgb(255.0 / 255.0, 69.0 / 255.0, 58.0 / 255.0);
+const DARK_DANGER: Color = Color::from_rgb(1.0, 69.0 / 255.0, 58.0 / 255.0);
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct SurfaceTokens {

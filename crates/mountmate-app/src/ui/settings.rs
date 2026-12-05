@@ -398,9 +398,19 @@ fn general_section<'a>(
                 .style(theme::text_muted)
                 .into()
             };
+            let name_col: Element<'_, Message> = if pref.tags.is_empty() {
+                text(&pref.name).size(13).into()
+            } else {
+                column![
+                    text(&pref.name).size(13),
+                    text(pref.tags.join(" · ")).size(11).style(theme::text_muted),
+                ]
+                .spacing(2)
+                .into()
+            };
             startup_card = startup_card
                 .push(hairline())
-                .push(setting_row(text(&pref.name).size(13), toggle_ctrl));
+                .push(setting_row(name_col, toggle_ctrl));
         }
     }
 
@@ -559,20 +569,14 @@ fn general_section<'a>(
                     ]
                     .spacing(2)
                     .width(Fill),
-                    button(match locale {
-                        Locale::English => "Register",
-                        Locale::Chinese => "注册菜单",
-                    })
-                    .padding([5, 11])
-                    .style(theme::button_secondary)
-                    .on_press(Message::RegisterFileManagerMenu),
-                    button(match locale {
-                        Locale::English => "Remove",
-                        Locale::Chinese => "移除",
-                    })
-                    .padding([5, 10])
-                    .style(theme::button_ghost)
-                    .on_press(Message::UnregisterFileManagerMenu),
+                    button(locale.text(TextKey::RegisterFileManagerMenu))
+                        .padding([5, 11])
+                        .style(theme::button_secondary)
+                        .on_press(Message::RegisterFileManagerMenu),
+                    button(locale.text(TextKey::RemoveFileManagerMenu))
+                        .padding([5, 10])
+                        .style(theme::button_ghost)
+                        .on_press(Message::UnregisterFileManagerMenu),
                 ]
                 .spacing(8)
                 .align_y(Center),
