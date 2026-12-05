@@ -160,7 +160,7 @@ pub(crate) fn icon<'a, M: 'a>(kind: Icon, size: f32, tone: IconTone) -> Element<
             svg::Style { color: Some(color) }
         });
     if disabled {
-        widget.opacity(0.62).into()
+        widget.opacity(0.62_f32).into()
     } else {
         widget.into()
     }
