@@ -96,6 +96,7 @@ use mount_feedback::{FeedbackRequest, MountFeedbacks, transfer_is_active};
 use navigation::{Navigation, Screen};
 mod sai_directory_flow;
 mod sai_directory_open;
+mod sai_directory_reuse;
 mod sai_setup;
 mod transfer_center;
 mod tray;
@@ -2059,6 +2060,9 @@ impl App {
         let suppress_info_toast = suppresses_info_toast(&message);
         let prev_publication_id = self.program_log.latest_publication().map(|entry| entry.id);
         let task = self.update_message(message);
+        if self.navigation.context() != Screen::ConnectionEditor || self.editor.draft.is_none() {
+            self.directory_link.cancel_editor();
+        }
         if self.navigation.context() != Screen::ConnectionEditor
             || self.editor.draft.as_ref().is_none_or(|draft| {
                 draft.source != ConnectionSource::SaiCluster
@@ -2228,6 +2232,42 @@ impl App {
                 return self.handle_app_command(command);
             }
             Message::DirectoryLink(message) => {
+                let opened = self.directory_link.succeeded(&message);
+                if self.directory_link.configuration_requested(&message) {
+                    if self.editor_saving
+                        || self.connection_list_saving
+                        || self.editor.draft.is_some()
+                    {
+                        self.directory_link.cancel_request();
+                        self.status = self.program_log.warning(match locale {
+                            Locale::English => "Save or cancel the current connection edit, then open the directory again.".into(),
+                            Locale::Chinese => "请先保存或取消当前连接编辑，再打开目录。".into(),
+                        });
+                        return Task::none();
+                    }
+                    if let Some(draft) = self.directory_link.configuration(&message, &self.servers)
+                    {
+                        self.ui.close_overlays();
+                        self.editor.sai.reset();
+                        self.editor.tags_input = draft.tags.join(", ");
+                        self.editor.custom_mountpoint = custom_mountpoint_value(&draft.mountpoint);
+                        self.editor.draft = Some(draft);
+                        self.editor.import_plan = None;
+                        self.editor.import_actions.clear();
+                        self.editor.notice = None;
+                        self.mount_after_save_server_id = None;
+                        self.invalidate_mountpoint_preflight();
+                        self.navigation.show(Screen::ConnectionEditor);
+                        self.editor.drives = available_windows_drive_letters().unwrap_or_default();
+                        self.status = self.program_log.info(match locale {
+                            Locale::English => {
+                                "Save this connection to open the requested directory.".into()
+                            }
+                            Locale::Chinese => "保存此连接后将打开所选目录。".into(),
+                        });
+                        return Task::none();
+                    }
+                }
                 if self.directory_link.signing_out(&message) {
                     self.editor.sai.reset();
                 }
@@ -2239,6 +2279,28 @@ impl App {
                 let task = self.directory_link.update(message, &self.paths, locale);
                 if self.directory_link.ready_to_exit() {
                     return iced::exit();
+                }
+                if opened {
+                    if self.editor.draft.is_none() {
+                        self.navigation.show(Screen::Connections);
+                    }
+                    self.status = self.program_log.info(match locale {
+                        Locale::English => "Opened in file manager".into(),
+                        Locale::Chinese => "已在文件管理器中打开".into(),
+                    });
+                }
+                if self.editor.draft.is_none()
+                    && !self.editor_saving
+                    && !self.connection_list_saving
+                    && let Some(configure) = self.directory_link.configuration_shortcut()
+                {
+                    return self.update_message(Message::DirectoryLink(configure));
+                }
+                if self.directory_link.needs_attention() {
+                    return Task::batch([
+                        task.map(Message::DirectoryLink),
+                        self.show_main_window(),
+                    ]);
                 }
                 return task.map(Message::DirectoryLink);
             }
@@ -2778,6 +2840,7 @@ impl App {
                     return Task::none();
                 }
                 self.ui.close_overlays();
+                self.directory_link.cancel_editor();
                 self.ui.editor_advanced_open = false;
                 let mut draft = ConnectionDraft::default();
                 self.editor.sai.reset();
@@ -3488,6 +3551,7 @@ impl App {
             }
             Message::CancelEditor => {
                 if !self.editor_saving {
+                    self.directory_link.cancel_editor();
                     self.editor.sai.reset();
                     self.editor.draft = None;
                     self.settings_draft = None;
@@ -3505,6 +3569,7 @@ impl App {
                 }
             }
             Message::ConnectionSourceChanged(source) => {
+                self.directory_link.cancel_editor();
                 self.editor.sai.reset();
                 self.editor.notice = None;
                 let mut reset_editor = false;
@@ -3581,12 +3646,14 @@ impl App {
                 {
                     if matches!(
                         &message,
-                        sai_setup::Message::Start
-                            | sai_setup::Message::ChooseDirectories
-                            | sai_setup::Message::Restart
-                            | sai_setup::Message::Cancel
+                        sai_setup::Message::Start | sai_setup::Message::Restart
                     ) {
                         self.directory_link.forget();
+                    } else if matches!(
+                        &message,
+                        sai_setup::Message::ChooseDirectories | sai_setup::Message::Cancel
+                    ) {
+                        self.directory_link.cancel_request();
                     }
                     let authorized = match &message {
                         sai_setup::Message::Authorized(id, Ok(_)) => Some(*id),
@@ -4081,6 +4148,7 @@ impl App {
             Message::ConnectionSaved(result) => {
                 self.editor_saving = false;
                 let mount_server_id = self.mount_after_save_server_id.take();
+                let opening_directory = self.directory_link.editing();
                 match result {
                     Ok(outcome) => {
                         let terminal_task = self.reconcile_interactive_sessions(&outcome.servers);
@@ -4104,8 +4172,12 @@ impl App {
                             terminal_task,
                             self.status_task(StatusPublishPolicy::Silent, None),
                             self.reconcile_startup_task(),
+                            self.directory_link
+                                .connection_saved(&self.paths)
+                                .map(Message::DirectoryLink),
                         ];
-                        if let Some(server_id) = mount_server_id
+                        if !opening_directory
+                            && let Some(server_id) = mount_server_id
                             && let Some(server) = self.servers.iter().find(|s| s.id == server_id)
                         {
                             let target_ids: Vec<String> = server
@@ -4556,6 +4628,7 @@ impl App {
                     return Task::none();
                 }
                 let mut draft = ConnectionDraft::default();
+                self.directory_link.cancel_editor();
                 self.editor.sai.reset();
                 draft.source = ConnectionSource::SshConfigBatch;
                 draft.batch_import_source = BatchImportSource::SshMountMateConfig;
@@ -4838,6 +4911,7 @@ impl App {
                     return Task::none();
                 }
                 self.ui.close_overlays();
+                self.directory_link.cancel_editor();
                 self.ui.editor_advanced_open = false;
                 let can_modify = self.can_modify(&id);
                 self.editor.sai.reset();
@@ -5258,10 +5332,15 @@ impl App {
 
     fn open_sai_directory(&mut self, directory: SaiDirectory) -> Task<Message> {
         self.ui.close_overlays();
+        let reuse = self.directory_link.can_reuse(&directory);
         let open =
             self.directory_link
                 .begin(directory, &self.paths, self.editor.sai.pending_login());
-        Task::batch([self.show_main_window(), open.map(Message::DirectoryLink)])
+        if reuse {
+            open.map(Message::DirectoryLink)
+        } else {
+            Task::batch([self.show_main_window(), open.map(Message::DirectoryLink)])
+        }
     }
 
     fn finish_exit(&mut self) -> Task<Message> {

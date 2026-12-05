@@ -52,9 +52,13 @@ pub fn open_mounted_directory(
     {
         linux::open_folder(&folder, dispatch)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
     {
         open_folder(&folder, dispatch)
+    }
+    #[cfg(windows)]
+    {
+        open_folder(root, &folder, dispatch)
     }
 }
 
@@ -99,7 +103,11 @@ fn open_folder(directory: &MountedDirectory, dispatch: &DirectoryDispatch) -> io
 }
 
 #[cfg(windows)]
-fn open_folder(directory: &MountedDirectory, dispatch: &DirectoryDispatch) -> io::Result<()> {
+fn open_folder(
+    root: &MountedRoot,
+    directory: &MountedDirectory,
+    dispatch: &DirectoryDispatch,
+) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows::Win32::System::Com::{
         CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance,
@@ -109,11 +117,6 @@ fn open_folder(directory: &MountedDirectory, dispatch: &DirectoryDispatch) -> io
     use windows::Win32::UI::Shell::{IShellDispatch, Shell};
     use windows::core::BSTR;
 
-    let name = directory
-        .path()
-        .as_os_str()
-        .encode_wide()
-        .collect::<Vec<_>>();
     // Explore is the folder-specific Shell automation method. Do not launch
     // the default verb for a path supplied by a desktop link.
     let initialized =
@@ -122,7 +125,15 @@ fn open_folder(directory: &MountedDirectory, dispatch: &DirectoryDispatch) -> io
     let result = (|| {
         let shell: IShellDispatch = unsafe { CoCreateInstance(&Shell, None, CLSCTX_INPROC_SERVER) }
             .map_err(io::Error::other)?;
+        let name: Vec<_> = root
+            .explorer_path(directory)?
+            .as_os_str()
+            .encode_wide()
+            .collect();
         let folder = VARIANT::from(BSTR::from_wide(&name));
+        // Explore can accept a filesystem namespace path that Explorer cannot display.
+        // Resolve it as a Shell folder before handing off the checked mount path.
+        let _shell_folder = unsafe { shell.NameSpace(&folder) }.map_err(io::Error::other)?;
         dispatch
             .dispatch(|| unsafe { shell.Explore(&folder) })?
             .map_err(io::Error::other)

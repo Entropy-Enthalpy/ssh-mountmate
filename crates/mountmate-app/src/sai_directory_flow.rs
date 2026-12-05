@@ -1,10 +1,12 @@
 use crate::i18n::Locale;
+use crate::sai_directory_reuse::{self, Binding};
 use crate::ui::components::{StatusTone, hairline, sai_micro_badge, status_dot};
 use crate::ui::svg_icons::{Icon, IconTone, icon, sai_mountmate_logo};
 use crate::ui::theme;
 use crate::{sai_directory_open, sai_setup};
 use iced::widget::{Space, button, column, container, row, text};
 use iced::{Center, Element, Fill, Length, Task};
+use mountmate_core::{connection::ConnectionDraft, model::ServerConfig};
 use mountmate_core::{paths::AppPaths, sai_directory::SaiDirectory};
 use mountmate_platform::DirectoryDispatch;
 use mountmate_sai::{Client, Error, Login, Session};
@@ -15,7 +17,17 @@ pub(super) enum Message {
     LoginStarted(u64, Result<Box<(Client, Login)>, Error>),
     Authorized(u64, Result<Arc<Session>, Error>),
     BrowserOpened(u64, bool),
-    Opened(u64, Result<(), sai_directory_open::OpenError>),
+    Opened(
+        u64,
+        Result<sai_directory_open::OpenResult, sai_directory_open::OpenError>,
+    ),
+    Reused(
+        u64,
+        Box<Binding>,
+        Result<bool, sai_directory_open::OpenError>,
+    ),
+    Configure(u64, Option<String>),
+    UseMapping(u64, String),
     Browser(u64),
     Cancel(u64),
     SignOut(u64),
@@ -27,6 +39,8 @@ enum Phase {
     Starting,
     Authorizing(Box<Login>),
     Opening,
+    NeedsMapping(Box<sai_directory_open::MappingRecovery>),
+    Editing,
 }
 
 struct Request {
@@ -34,12 +48,14 @@ struct Request {
     active: Arc<DirectoryDispatch>,
     phase: Phase,
     signed_in: bool,
+    selected_mapping: Option<String>,
 }
 
 #[derive(Default)]
 pub(super) struct State {
     generation: u64,
     session: Option<Arc<Session>>,
+    bindings: Vec<Binding>,
     request: Option<Request>,
     authorization: Option<iced::task::Handle>,
     browser_failed: bool,
@@ -69,18 +85,101 @@ impl State {
             active: Arc::new(DirectoryDispatch::default()),
             phase: editor_login.map_or(Phase::Starting, Phase::EditorLogin),
             signed_in: editor_login.is_some(),
+            selected_mapping: None,
         });
         if editor_login.is_some() {
             Task::none()
-        } else if self.session.is_some() {
-            self.open(paths)
         } else {
-            self.sign_in()
+            self.open(paths)
         }
     }
 
     pub(super) fn remember(&mut self, session: Arc<Session>) {
+        self.bindings.clear();
         self.session = Some(session);
+    }
+
+    pub(super) fn can_reuse(&self, directory: &SaiDirectory) -> bool {
+        self.bindings
+            .iter()
+            .any(|binding| binding.matches(directory, None))
+    }
+
+    pub(super) fn needs_attention(&self) -> bool {
+        self.notice.is_some()
+            || self.request.as_ref().is_some_and(|request| {
+                matches!(
+                    request.phase,
+                    Phase::Starting | Phase::Authorizing(_) | Phase::NeedsMapping(_)
+                )
+            })
+    }
+
+    pub(super) fn succeeded(&self, message: &Message) -> bool {
+        matches!(message, Message::Opened(id, Ok(sai_directory_open::OpenResult::Opened(_)))
+            | Message::Reused(id, _, Ok(true)) if *id == self.generation)
+    }
+
+    pub(super) fn configuration_shortcut(&self) -> Option<Message> {
+        let Phase::NeedsMapping(recovery) = &self.request.as_ref()?.phase else {
+            return None;
+        };
+        (recovery.targets.is_empty() && recovery.connections.len() <= 1).then(|| {
+            Message::Configure(
+                self.generation,
+                recovery.connections.first().map(|(id, _)| id.clone()),
+            )
+        })
+    }
+
+    pub(super) fn configuration(
+        &mut self,
+        message: &Message,
+        servers: &[ServerConfig],
+    ) -> Option<ConnectionDraft> {
+        let Message::Configure(id, connection) = message else {
+            return None;
+        };
+        if *id != self.generation {
+            return None;
+        }
+        let request = self.request.as_mut()?;
+        let Phase::NeedsMapping(recovery) = &request.phase else {
+            return None;
+        };
+        let draft = recovery.draft(servers, connection.as_deref())?;
+        request.phase = Phase::Editing;
+        request.selected_mapping = None;
+        Some(draft)
+    }
+
+    pub(super) fn configuration_requested(&self, message: &Message) -> bool {
+        matches!(message, Message::Configure(id, _) if *id == self.generation
+            && self.request.as_ref().is_some_and(|request| matches!(request.phase, Phase::NeedsMapping(_))))
+    }
+
+    pub(super) fn connection_saved(&mut self, paths: &AppPaths) -> Task<Message> {
+        if self
+            .request
+            .as_ref()
+            .is_some_and(|request| matches!(request.phase, Phase::Editing))
+        {
+            self.open(paths)
+        } else {
+            Task::none()
+        }
+    }
+
+    pub(super) fn cancel_editor(&mut self) {
+        if self.editing() {
+            self.cancel_request();
+        }
+    }
+
+    pub(super) fn editing(&self) -> bool {
+        self.request
+            .as_ref()
+            .is_some_and(|request| matches!(request.phase, Phase::Editing))
     }
 
     pub(super) fn editor_login(&self) -> Option<u64> {
@@ -115,6 +214,12 @@ impl State {
     pub(super) fn forget(&mut self) {
         self.clear_request();
         self.session = None;
+        self.bindings.clear();
+    }
+
+    pub(super) fn cancel_request(&mut self) {
+        self.clear_request();
+        self.bindings.clear();
     }
 
     fn clear_request(&mut self) {
@@ -153,6 +258,7 @@ impl State {
         request.signed_in = true;
         request.phase = Phase::Starting;
         self.session = None;
+        self.bindings.clear();
         let generation = self.generation;
         let (task, handle) = Task::perform(sai_setup::start_device_login(true), move |result| {
             Message::LoginStarted(generation, result)
@@ -163,7 +269,7 @@ impl State {
     }
 
     fn open(&mut self, paths: &AppPaths) -> Task<Message> {
-        let (Some(request), Some(session)) = (self.request.as_mut(), self.session.clone()) else {
+        let Some(request) = self.request.as_mut() else {
             return Task::none();
         };
         request.phase = Phase::Opening;
@@ -172,6 +278,26 @@ impl State {
             return Task::none();
         }
         let generation = self.generation;
+        if let Some(index) = self.bindings.iter().position(|binding| {
+            binding.matches(&request.directory, request.selected_mapping.as_deref())
+        }) {
+            let binding = self.bindings.remove(index);
+            let original = binding.clone();
+            self.workers += 1;
+            return Task::perform(
+                sai_directory_reuse::open(
+                    binding,
+                    request.directory.clone(),
+                    paths.clone(),
+                    crate::application_root(),
+                    request.active.clone(),
+                ),
+                move |result| Message::Reused(generation, Box::new(original.clone()), result),
+            );
+        }
+        let Some(session) = self.session.clone() else {
+            return self.sign_in();
+        };
         self.workers += 1;
         Task::perform(
             sai_directory_open::open(
@@ -180,6 +306,7 @@ impl State {
                 paths.clone(),
                 crate::application_root(),
                 request.active.clone(),
+                request.selected_mapping.clone(),
             ),
             move |result| Message::Opened(generation, result),
         )
@@ -187,7 +314,15 @@ impl State {
 
     fn finish(&mut self, result: Result<(), String>) {
         self.clear_request();
-        self.notice = Some(result);
+        self.notice = result.err().map(Err);
+    }
+
+    fn remember_binding(&mut self, binding: Binding) {
+        if let Some(request) = &self.request {
+            self.bindings
+                .retain(|saved| !saved.matches(&request.directory, None));
+        }
+        self.bindings.push(binding);
     }
 
     fn browser(&self, login: &Login) -> Task<Message> {
@@ -251,7 +386,48 @@ impl State {
                         return self.sign_in();
                     }
                 }
-                self.finish(result.map_err(|error| error.message(locale)));
+                match result {
+                    Ok(sai_directory_open::OpenResult::NeedsMapping(recovery)) => {
+                        if let Some(request) = self.request.as_mut() {
+                            request.phase = Phase::NeedsMapping(recovery);
+                        }
+                    }
+                    Ok(sai_directory_open::OpenResult::Opened(binding)) => {
+                        self.remember_binding(*binding);
+                        self.finish(Ok(()));
+                    }
+                    Err(error) => self.finish(Err(error.message(locale))),
+                }
+            }
+            Message::Reused(id, binding, result) => {
+                self.workers -= 1;
+                if id != self.generation {
+                    if self
+                        .request
+                        .as_ref()
+                        .is_some_and(|request| matches!(request.phase, Phase::Opening))
+                    {
+                        return self.open(paths);
+                    }
+                    return Task::none();
+                }
+                match result {
+                    Ok(true) => {
+                        self.remember_binding(*binding);
+                        self.finish(Ok(()));
+                    }
+                    Ok(false) => return self.open(paths),
+                    Err(error) => self.finish(Err(error.message(locale))),
+                }
+            }
+            Message::UseMapping(id, target) if id == self.generation => {
+                if let Some(request) = self.request.as_mut()
+                    && let Phase::NeedsMapping(recovery) = &request.phase
+                    && recovery.targets.iter().any(|(saved, _)| saved == &target)
+                {
+                    request.selected_mapping = Some(target);
+                    return self.open(paths);
+                }
             }
             Message::Browser(id) if id == self.generation => {
                 if let Some(Request {
@@ -263,7 +439,7 @@ impl State {
                 }
             }
             Message::BrowserOpened(id, ok) if id == self.generation => self.browser_failed = !ok,
-            Message::Cancel(id) if id == self.generation => self.clear_request(),
+            Message::Cancel(id) if id == self.generation => self.cancel_request(),
             Message::SignOut(id) if id == self.generation => self.forget(),
             Message::Dismiss(id) if id == self.generation => self.notice = None,
             _ => {}
@@ -272,6 +448,13 @@ impl State {
     }
 
     pub(super) fn view(&self, locale: Locale, dark: bool) -> Option<Element<'_, Message>> {
+        if self
+            .request
+            .as_ref()
+            .is_some_and(|request| matches!(request.phase, Phase::Editing))
+        {
+            return None;
+        }
         let tr = |en, zh| if locale == Locale::English { en } else { zh };
         let id = self.generation;
 
@@ -386,6 +569,72 @@ impl State {
             let mut actions = row![].spacing(8).align_y(Center);
             match &self.request.as_ref()?.phase {
                 Phase::EditorLogin(_) => unreachable!("handled above"),
+                Phase::Editing => unreachable!("connection editor is visible"),
+                Phase::NeedsMapping(recovery) => {
+                    let subpath = self.request.as_ref()?.directory.subpath();
+                    let full_path = if subpath.is_empty() {
+                        recovery.grant.root.path.clone()
+                    } else {
+                        format!(
+                            "{}/{}",
+                            recovery.grant.root.path.trim_end_matches('/'),
+                            subpath
+                        )
+                    };
+                    content = content.push(
+                        container(
+                            column![
+                                text(&recovery.grant.root.display_name)
+                                    .size(14)
+                                    .font(theme::font_semibold()),
+                                text(full_path)
+                                    .size(12)
+                                    .font(iced::Font::MONOSPACE)
+                                    .style(theme::text_secondary),
+                            ]
+                            .spacing(5),
+                        )
+                        .padding([10, 12])
+                        .width(Fill)
+                        .style(theme::subtle_panel),
+                    );
+                    if recovery.targets.is_empty() {
+                        content = content.push(text(tr(
+                            "Choose where to save this directory.",
+                            "选择保存此目录的连接。",
+                        )));
+                        for (connection, label) in &recovery.connections {
+                            content = content.push(
+                                button(text(label))
+                                    .padding([9, 14])
+                                    .width(Fill)
+                                    .style(theme::button_secondary)
+                                    .on_press(Message::Configure(id, Some(connection.clone()))),
+                            );
+                        }
+                        content = content.push(
+                            button(tr("Set up a new connection", "配置新连接"))
+                                .padding([9, 14])
+                                .width(Fill)
+                                .style(theme::button_secondary)
+                                .on_press(Message::Configure(id, None)),
+                        );
+                    } else {
+                        content = content.push(text(tr(
+                            "Choose the saved mount to open.",
+                            "选择要打开的已保存挂载。",
+                        )));
+                        for (target, label) in &recovery.targets {
+                            content = content.push(
+                                button(text(label))
+                                    .padding([9, 14])
+                                    .width(Fill)
+                                    .style(theme::button_secondary)
+                                    .on_press(Message::UseMapping(id, target.clone())),
+                            );
+                        }
+                    }
+                }
                 Phase::Starting => {
                     content = content.push(
                         row![
@@ -564,6 +813,7 @@ mod tests {
                 active: Arc::new(DirectoryDispatch::default()),
                 phase: Phase::Opening,
                 signed_in: false,
+                selected_mapping: None,
             }),
             workers: 1,
             ..Default::default()
@@ -603,5 +853,36 @@ mod tests {
             Locale::English,
         );
         assert!(flow.ready_to_exit());
+    }
+
+    #[test]
+    fn cancelling_connection_edit_cannot_resume_the_old_directory_after_another_save() {
+        let paths = AppPaths::discover();
+        let active = Arc::new(DirectoryDispatch::default());
+        let mut flow = State {
+            request: Some(Request {
+                directory: directory("original"),
+                active: active.clone(),
+                phase: Phase::Editing,
+                signed_in: true,
+                selected_mapping: None,
+            }),
+            ..State::default()
+        };
+        let original = flow.generation;
+        flow.cancel_editor();
+        assert!(active.is_cancelled());
+        assert!(!flow.editing() && flow.request.is_none());
+        let _ = flow.connection_saved(&paths);
+        assert!(flow.request.is_none() && flow.workers == 0);
+        let _ = flow.begin(directory("replacement"), &paths, None);
+        assert!(
+            flow.configuration(&Message::Configure(original, None), &[])
+                .is_none()
+        );
+        assert_eq!(
+            flow.request.as_ref().unwrap().directory,
+            directory("replacement")
+        );
     }
 }

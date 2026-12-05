@@ -176,7 +176,8 @@ pub(super) fn open_root(
     if !is_rclone(&original, serial)? {
         return Err(changed());
     }
-    let path = stable_volume(&original, &path)?;
+    let shell_mountpoint = path;
+    let path = stable_volume(&original, &shell_mountpoint)?;
     let file = directory(&path)?;
     let original_id = file_id(&original)?;
     if !is_rclone(&file, serial)? || file_id(&file)? != original_id {
@@ -189,8 +190,31 @@ pub(super) fn open_root(
     Ok(MountedRoot {
         file,
         path,
+        shell_mountpoint,
         identity,
     })
+}
+
+pub(super) fn explorer_path(root: &MountedRoot, folder: &MountedDirectory) -> io::Result<PathBuf> {
+    let relative = folder
+        .path()
+        .strip_prefix(&root.path)
+        .map_err(|_| changed())?;
+    let alias = &root.shell_mountpoint;
+    let original = directory(alias)?;
+    if stable_volume(&original, alias)? != root.path || file_id(&original)? != file_id(&root.file)?
+    {
+        return Err(changed());
+    }
+    let path = if relative.as_os_str().is_empty() {
+        alias.clone()
+    } else {
+        alias.join(relative)
+    };
+    if file_id(&directory(&path)?)? != file_id(folder.file())? {
+        return Err(changed());
+    }
+    Ok(path)
 }
 
 pub(super) fn open_child(_: &MountedRoot, parent: &File, name: &str) -> io::Result<File> {
@@ -240,6 +264,7 @@ pub(super) fn test_root(path: &Path) -> io::Result<MountedRoot> {
     Ok(MountedRoot {
         file,
         path: path.to_owned(),
+        shell_mountpoint: path.to_owned(),
         identity,
     })
 }
