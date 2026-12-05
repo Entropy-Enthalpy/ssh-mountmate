@@ -132,10 +132,7 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
             text(if app.editor_saving {
                 locale.text(TextKey::Saving)
             } else {
-                match locale {
-                    Locale::English => "Import selected",
-                    Locale::Chinese => "导入所选连接",
-                }
+                locale.text(TextKey::Import)
             })
             .size(13)
             .font(theme::font_medium()),
