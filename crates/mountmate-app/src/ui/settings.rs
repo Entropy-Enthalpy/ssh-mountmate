@@ -403,7 +403,9 @@ fn general_section<'a>(
             } else {
                 column![
                     text(&pref.name).size(13),
-                    text(pref.tags.join(" · ")).size(11).style(theme::text_muted),
+                    text(pref.tags.join(" · "))
+                        .size(11)
+                        .style(theme::text_muted),
                 ]
                 .spacing(2)
                 .into()
