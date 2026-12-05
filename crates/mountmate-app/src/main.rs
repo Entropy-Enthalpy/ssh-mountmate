@@ -9628,7 +9628,11 @@ fn apply_macos_titlebar_theme(ns_view: *mut std::ffi::c_void, dark: bool) {
         if appearance.is_null() {
             return;
         }
-        send_void(ns_window, sel_registerName(c"setAppearance:".as_ptr()), appearance);
+        send_void(
+            ns_window,
+            sel_registerName(c"setAppearance:".as_ptr()),
+            appearance,
+        );
     }
 }
 
