@@ -77,9 +77,7 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
     }
 
     let show_search_input = !reordering
-        && (app.servers.len() >= 4
-            || app.ui.search_expanded
-            || !app.connection_search.is_empty());
+        && (app.servers.len() >= 4 || app.ui.search_expanded || !app.connection_search.is_empty());
 
     let search_control: Element<'_, Message> = if reordering {
         Space::new().width(0).into()
@@ -482,11 +480,8 @@ fn mode_banner<'a>(app: &'a App, locale: Locale) -> Option<Element<'a, Message>>
         && visible_ids
             .iter()
             .all(|id| app.selected_connections.contains(*id));
-    let selected_can_delete = selected_any
-        && app
-            .selected_connections
-            .iter()
-            .all(|id| app.can_modify(id));
+    let selected_can_delete =
+        selected_any && app.selected_connections.iter().all(|id| app.can_modify(id));
 
     let body: Element<'_, Message> = match app.connection_list_mode {
         ConnectionListMode::Browse => return None,
@@ -660,9 +655,7 @@ fn mode_banner<'a>(app: &'a App, locale: Locale) -> Option<Element<'a, Message>>
             })
             .padding([5, 12])
             .style(theme::button_primary)
-            .on_press_maybe(
-                (!app.connection_list_saving).then_some(Message::SaveConnectionOrder),
-            ),
+            .on_press_maybe((!app.connection_list_saving).then_some(Message::SaveConnectionOrder),),
         ]
         .spacing(8)
         .align_y(Center)
@@ -681,11 +674,13 @@ fn mode_banner<'a>(app: &'a App, locale: Locale) -> Option<Element<'a, Message>>
 fn tag_filter_bar<'a>(app: &'a App, tags: &[String], locale: Locale) -> Element<'a, Message> {
     let all_selected = app.connection_tag_filter.is_none();
     let mut pills = row![
-        button(text(match locale {
-            Locale::English => "All",
-            Locale::Chinese => "全部",
-        })
-        .size(12))
+        button(
+            text(match locale {
+                Locale::English => "All",
+                Locale::Chinese => "全部",
+            })
+            .size(12)
+        )
         .padding([4, 11])
         .style(move |t, s| theme::button_pill(t, s, all_selected))
         .on_press(Message::ConnectionTagFilterChanged(None)),
@@ -827,23 +822,24 @@ fn single_mount_card<'a>(
 
     if list_mode == ConnectionListMode::Tags && !server.tags.is_empty() {
         for tag in &server.tags {
-            title_row = title_row.push(
-                container(
-                    row![
-                        text(tag).size(11).style(theme::text_secondary),
-                        button(icon(Icon::Close, 10.0, IconTone::Secondary))
-                            .padding([1, 3])
-                            .style(theme::button_ghost)
-                            .on_press_maybe((!app.connection_list_saving).then_some(
-                                Message::RemoveConnectionTag(id.clone(), tag.clone()),
-                            )),
-                    ]
-                    .spacing(3)
-                    .align_y(Center),
-                )
-                .padding([1, 6])
-                .style(theme::pill_badge),
-            );
+            title_row =
+                title_row.push(
+                    container(
+                        row![
+                            text(tag).size(11).style(theme::text_secondary),
+                            button(icon(Icon::Close, 10.0, IconTone::Secondary))
+                                .padding([1, 3])
+                                .style(theme::button_ghost)
+                                .on_press_maybe((!app.connection_list_saving).then_some(
+                                    Message::RemoveConnectionTag(id.clone(), tag.clone()),
+                                )),
+                        ]
+                        .spacing(3)
+                        .align_y(Center),
+                    )
+                    .padding([1, 6])
+                    .style(theme::pill_badge),
+                );
         }
     }
 
@@ -901,15 +897,11 @@ fn single_mount_card<'a>(
         } else {
             compact_remote_summary(&server.remote_path, locale)
         };
-        details = details.push(
-            text(subtitle)
-                .size(12)
-                .style(if tone == StatusTone::Error {
-                    theme::text_danger
-                } else {
-                    theme::text_secondary
-                }),
-        );
+        details = details.push(text(subtitle).size(12).style(if tone == StatusTone::Error {
+            theme::text_danger
+        } else {
+            theme::text_secondary
+        }));
     }
 
     if let Some(op_error) = error {
@@ -938,33 +930,32 @@ fn single_mount_card<'a>(
     if list_mode == ConnectionListMode::Batch {
         let selection_id = id.clone();
         let startup_id = id.clone();
-        let startup_control: Element<'_, Message> =
-            if login_startup_available && !app.connection_list_saving {
-                checkbox(auto_mount_at_login)
-                    .label(match locale {
-                        Locale::English => "At login",
-                        Locale::Chinese => "登录自启",
-                    })
-                    .on_toggle(move |enabled| {
-                        Message::BatchStartupChanged(startup_id.clone(), enabled)
-                    })
-                    .into()
-            } else if login_startup_available {
-                checkbox(auto_mount_at_login)
-                    .label(match locale {
-                        Locale::English => "At login",
-                        Locale::Chinese => "登录自启",
-                    })
-                    .into()
-            } else {
-                text(match locale {
-                    Locale::English => "Interactive",
-                    Locale::Chinese => "交互登录",
+        let startup_control: Element<'_, Message> = if login_startup_available
+            && !app.connection_list_saving
+        {
+            checkbox(auto_mount_at_login)
+                .label(match locale {
+                    Locale::English => "At login",
+                    Locale::Chinese => "登录自启",
                 })
-                .size(12)
-                .style(theme::text_muted)
+                .on_toggle(move |enabled| Message::BatchStartupChanged(startup_id.clone(), enabled))
                 .into()
-            };
+        } else if login_startup_available {
+            checkbox(auto_mount_at_login)
+                .label(match locale {
+                    Locale::English => "At login",
+                    Locale::Chinese => "登录自启",
+                })
+                .into()
+        } else {
+            text(match locale {
+                Locale::English => "Interactive",
+                Locale::Chinese => "交互登录",
+            })
+            .size(12)
+            .style(theme::text_muted)
+            .into()
+        };
 
         return container(
             row![
@@ -1061,8 +1052,8 @@ fn single_mount_card<'a>(
                 button(
                     text(if busy {
                         match locale {
-                            Locale::English => "Mounting…",
-                            Locale::Chinese => "挂载中…",
+                            Locale::English => "Mounting…".to_owned(),
+                            Locale::Chinese => "挂载中…".to_owned(),
                         }
                     } else {
                         op_label
@@ -1193,23 +1184,24 @@ fn cluster_group_card<'a>(
 
     if list_mode == ConnectionListMode::Tags {
         for tag in &server.tags {
-            group_title = group_title.push(
-                container(
-                    row![
-                        text(tag).size(11).style(theme::text_secondary),
-                        button(icon(Icon::Close, 10.0, IconTone::Secondary))
-                            .padding([1, 3])
-                            .style(theme::button_ghost)
-                            .on_press_maybe((!app.connection_list_saving).then_some(
-                                Message::RemoveConnectionTag(id.clone(), tag.clone()),
-                            )),
-                    ]
-                    .spacing(3)
-                    .align_y(Center),
-                )
-                .padding([1, 6])
-                .style(theme::pill_badge),
-            );
+            group_title =
+                group_title.push(
+                    container(
+                        row![
+                            text(tag).size(11).style(theme::text_secondary),
+                            button(icon(Icon::Close, 10.0, IconTone::Secondary))
+                                .padding([1, 3])
+                                .style(theme::button_ghost)
+                                .on_press_maybe((!app.connection_list_saving).then_some(
+                                    Message::RemoveConnectionTag(id.clone(), tag.clone()),
+                                )),
+                        ]
+                        .spacing(3)
+                        .align_y(Center),
+                    )
+                    .padding([1, 6])
+                    .style(theme::pill_badge),
+                );
         }
     }
 
@@ -1219,22 +1211,22 @@ fn cluster_group_card<'a>(
             let startup_id = id.clone();
             let auto_mount = (app.settings.startup_all || server.auto_mount_at_login)
                 && server.connection_method != ConnectionMethod::Interactive;
-            let startup_control: Element<'_, Message> =
-                if server.connection_method != ConnectionMethod::Interactive
-                    && !app.connection_list_saving
-                {
-                    checkbox(auto_mount)
-                        .label(match locale {
-                            Locale::English => "At login",
-                            Locale::Chinese => "登录自启",
-                        })
-                        .on_toggle(move |enabled| {
-                            Message::BatchStartupChanged(startup_id.clone(), enabled)
-                        })
-                        .into()
-                } else {
-                    Space::new().width(0).into()
-                };
+            let startup_control: Element<'_, Message> = if server.connection_method
+                != ConnectionMethod::Interactive
+                && !app.connection_list_saving
+            {
+                checkbox(auto_mount)
+                    .label(match locale {
+                        Locale::English => "At login",
+                        Locale::Chinese => "登录自启",
+                    })
+                    .on_toggle(move |enabled| {
+                        Message::BatchStartupChanged(startup_id.clone(), enabled)
+                    })
+                    .into()
+            } else {
+                Space::new().width(0).into()
+            };
             row![
                 checkbox(app.selected_connections.contains(id)).on_toggle(move |selected| {
                     Message::BatchSelectionChanged(selection_id.clone(), selected)
@@ -1294,7 +1286,9 @@ fn cluster_group_card<'a>(
                 .into()
             } else {
                 let mut group_actions = row![].spacing(4).align_y(Center);
-                let can_mount_any = targets.iter().any(|target| app.mapping_can_modify(&target.id));
+                let can_mount_any = targets
+                    .iter()
+                    .any(|target| app.mapping_can_modify(&target.id));
                 if can_mount_any {
                     group_actions = group_actions.push(
                         button(text(locale.text(TextKey::MountAll)).size(12))

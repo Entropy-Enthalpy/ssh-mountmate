@@ -320,7 +320,10 @@ pub(crate) fn button_destructive(theme: &Theme, status: button::Status) -> butto
     let (bg, fg) = match status {
         button::Status::Active => (None, t.danger),
         button::Status::Hovered => (Some(Background::Color(t.danger_soft)), t.danger),
-        button::Status::Pressed => (Some(Background::Color(with_alpha(t.danger, 0.22))), t.danger),
+        button::Status::Pressed => (
+            Some(Background::Color(with_alpha(t.danger, 0.22))),
+            t.danger,
+        ),
         button::Status::Disabled => (None, with_alpha(t.danger, 0.4)),
     };
     button::Style {

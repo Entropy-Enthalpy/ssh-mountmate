@@ -98,15 +98,13 @@ pub(crate) fn connection_view<'a>(
         } else {
             ProgressTone::Normal
         };
-        content = content.push(
-            text(transfer_label(locale, snapshot))
-                .size(13)
-                .style(if tone == ProgressTone::Danger {
-                    theme::text_danger
-                } else {
-                    theme::text_secondary
-                }),
-        );
+        content = content.push(text(transfer_label(locale, snapshot)).size(13).style(
+            if tone == ProgressTone::Danger {
+                theme::text_danger
+            } else {
+                theme::text_secondary
+            },
+        ));
         if transfer_is_active(snapshot) {
             content = content.push(
                 progress_bar(0.0..=100.0, snapshot.percentage as f32)
@@ -177,16 +175,12 @@ fn file_view(file: &TransferFile, locale: Locale) -> Element<'_, Message> {
         }
     } else {
         match locale {
-            Locale::English => format!(
-                "{} / {}",
-                format_bytes(file.bytes),
-                format_bytes(file.size)
-            ),
-            Locale::Chinese => format!(
-                "{} / {}",
-                format_bytes(file.bytes),
-                format_bytes(file.size)
-            ),
+            Locale::English => {
+                format!("{} / {}", format_bytes(file.bytes), format_bytes(file.size))
+            }
+            Locale::Chinese => {
+                format!("{} / {}", format_bytes(file.bytes), format_bytes(file.size))
+            }
         }
     };
     let activity = if file.uploading {

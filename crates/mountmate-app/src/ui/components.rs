@@ -32,11 +32,13 @@ pub(crate) fn status_dot<'a, M: 'a>(tone: StatusTone) -> Element<'a, M> {
                 StatusTone::Idle => t.ink_muted,
                 StatusTone::Error => t.danger,
             };
-            container::Style::default().background(color).border(Border {
-                color: Color::TRANSPARENT,
-                width: 0.0,
-                radius: 999.0.into(),
-            })
+            container::Style::default()
+                .background(color)
+                .border(Border {
+                    color: Color::TRANSPARENT,
+                    width: 0.0,
+                    radius: 999.0.into(),
+                })
         })
         .into()
 }
@@ -138,29 +140,29 @@ pub(crate) fn capacity_strip<'a>(
         parts.push(usage_label);
     }
 
-    let mut summary_row = row![text(parts.join("  ·  ")).size(12).style(theme::text_secondary)]
-        .spacing(6)
-        .align_y(Center);
+    let mut summary_row = row![
+        text(parts.join("  ·  "))
+            .size(12)
+            .style(theme::text_secondary)
+    ]
+    .spacing(6)
+    .align_y(Center);
 
     if let Some(tip) = info_tip {
-        summary_row = summary_row.push(
-            tooltip(
-                container(icon(Icon::Info, 13.0, IconTone::Muted)).padding([1, 2]),
-                container(text(tip).size(12))
-                    .padding([8, 10])
-                    .max_width(280)
-                    .style(theme::tooltip_card),
-                tooltip::Position::Top,
-            ),
-        );
+        summary_row = summary_row.push(tooltip(
+            container(icon(Icon::Info, 13.0, IconTone::Muted)).padding([1, 2]),
+            container(text(tip).size(12))
+                .padding([8, 10])
+                .max_width(280)
+                .style(theme::tooltip_card),
+            tooltip::Position::Top,
+        ));
     }
 
     let mut content = column![summary_row].spacing(5).width(Fill);
     if let Some(pct) = percentage {
-        let tone = progress_tone_for_percent(
-            pct,
-            capacity.is_some_and(CapacityInfo::soft_limit_exceeded),
-        );
+        let tone =
+            progress_tone_for_percent(pct, capacity.is_some_and(CapacityInfo::soft_limit_exceeded));
         content = content.push(
             progress_bar(0.0..=100.0, pct)
                 .girth(Length::Fixed(3.0))

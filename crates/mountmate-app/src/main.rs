@@ -6724,8 +6724,7 @@ impl App {
                         text(&prompt.title)
                             .size(18)
                             .font(ui::theme::font_semibold()),
-                        scrollable(text(&prompt.description).size(14))
-                            .height(Length::Fixed(310.0)),
+                        scrollable(text(&prompt.description).size(14)).height(Length::Fixed(310.0)),
                         row![
                             button(text(&prompt.cancel).size(13))
                                 .padding([6, 14])
@@ -6742,14 +6741,10 @@ impl App {
                             .style(ui::theme::button_ghost)
                             .on_press(Message::CopyHostKeyDetails),
                             Space::new().width(Fill),
-                            button(
-                                text(&prompt.accept)
-                                    .size(13)
-                                    .font(ui::theme::font_medium()),
-                            )
-                            .padding([6, 16])
-                            .style(ui::theme::button_primary)
-                            .on_press(Message::HostKeyDecision(true)),
+                            button(text(&prompt.accept).size(13).font(ui::theme::font_medium()),)
+                                .padding([6, 16])
+                                .style(ui::theme::button_primary)
+                                .on_press(Message::HostKeyDecision(true)),
                         ]
                         .spacing(8)
                         .align_y(Center),

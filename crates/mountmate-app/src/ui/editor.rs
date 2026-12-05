@@ -170,9 +170,12 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
         );
         return editor_page_shell(
             header,
-            column![controls.freeze(source_selector), controls.freeze(import_body)]
-                .spacing(16)
-                .max_width(820),
+            column![
+                controls.freeze(source_selector),
+                controls.freeze(import_body)
+            ]
+            .spacing(16)
+            .max_width(820),
         );
     }
 
@@ -181,7 +184,11 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
     // -----------------------------------------------------------------------
     if draft.source == ConnectionSource::SaiCluster && app.editor.sai.in_progress() {
         let stepper = sai_wizard_stepper(
-            if app.editor.sai.directory_only() { 2 } else { 1 },
+            if app.editor.sai.directory_only() {
+                2
+            } else {
+                1
+            },
             locale,
         );
         let picker = app.editor.sai.view(locale).map(Message::SaiSetup);
@@ -253,14 +260,12 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
                 },
                 None,
             ),
-            row![
-                mounted_controls.input(
-                    locale.text(TextKey::Name),
-                    &draft.name,
-                    ConnectionField::Name,
-                    requirements.name,
-                ),
-            ],
+            row![mounted_controls.input(
+                locale.text(TextKey::Name),
+                &draft.name,
+                ConnectionField::Name,
+                requirements.name,
+            ),],
         ]
         .spacing(12);
 
@@ -296,11 +301,8 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
             if let Some(auth_inputs) =
                 auth_credential_inputs(draft, &field_controls, &requirements, source_locked, locale)
             {
-                core_card = core_card.push(freeze_ssh_config_fields(
-                    auth_inputs,
-                    locale,
-                    source_locked,
-                ));
+                core_card =
+                    core_card.push(freeze_ssh_config_fields(auth_inputs, locale, source_locked));
             }
         }
 
@@ -368,11 +370,7 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
             .push(hairline())
             .push(container(mounted_controls.freeze(advanced_body)).padding([14, 16]));
     }
-    page_sections = page_sections.push(
-        container(advanced_wrapper)
-            .width(Fill)
-            .style(theme::card),
-    );
+    page_sections = page_sections.push(container(advanced_wrapper).width(Fill).style(theme::card));
 
     editor_page_shell(header, page_sections)
 }
@@ -622,9 +620,13 @@ fn ssh_config_picker_card<'a>(
     if !hosts.is_empty() {
         col = col.push(labeled_control(
             locale.text(TextKey::SshHost),
-            pick_list(hosts, Some(draft.host_alias.clone()), Message::SshHostSelected)
-                .style(move |t, s| theme::pick_list_style(t, s, locked))
-                .width(Fill),
+            pick_list(
+                hosts,
+                Some(draft.host_alias.clone()),
+                Message::SshHostSelected,
+            )
+            .style(move |t, s| theme::pick_list_style(t, s, locked))
+            .width(Fill),
         ));
     }
     col = col.push(
@@ -985,9 +987,7 @@ fn mount_points_card<'a>(
                 row![
                     text_input(locale.text(TextKey::Mountpoint), custom_value)
                         .id("connection-mountpoint")
-                        .on_input_maybe(
-                            (!path_locked).then_some(Message::CustomMountpointChanged)
-                        )
+                        .on_input_maybe((!path_locked).then_some(Message::CustomMountpointChanged))
                         .style(theme::input)
                         .width(Fill),
                     button(locale.text(TextKey::Browse))
@@ -1163,12 +1163,14 @@ fn mount_points_card<'a>(
         button(
             row![
                 icon(Icon::Plus, 14.0, IconTone::Secondary),
-                text(match (locale, draft.source == ConnectionSource::SaiCluster) {
-                    (Locale::English, true) => "Add directory manually",
-                    (Locale::Chinese, true) => "手动添加目录",
-                    (Locale::English, false) => "Add directory",
-                    (Locale::Chinese, false) => "添加目录",
-                })
+                text(
+                    match (locale, draft.source == ConnectionSource::SaiCluster) {
+                        (Locale::English, true) => "Add directory manually",
+                        (Locale::Chinese, true) => "手动添加目录",
+                        (Locale::English, false) => "Add directory",
+                        (Locale::Chinese, false) => "添加目录",
+                    }
+                )
                 .size(12),
             ]
             .spacing(5)
@@ -1221,6 +1223,7 @@ fn advanced_options_body<'a>(
         source_locked,
     );
 
+    let mounted_locked = mounted_controls.locked;
     let transport = labeled_control_with_help(
         locale.text(TextKey::Transport),
         pick_list(
@@ -1231,7 +1234,7 @@ fn advanced_options_body<'a>(
             )),
             |method| Message::ConnectionMethodChanged(method.value),
         )
-        .style(move |t, s| theme::pick_list_style(t, s, mounted_controls.locked))
+        .style(move |t, s| theme::pick_list_style(t, s, mounted_locked))
         .width(Fill),
         transport_help(locale),
     );

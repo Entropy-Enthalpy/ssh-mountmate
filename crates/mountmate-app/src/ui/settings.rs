@@ -122,11 +122,12 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
     .width(Fill)
     .height(Fill);
 
-    let base: Element<'_, Message> = container(column![header, split_body].width(Fill).height(Fill))
-        .width(Fill)
-        .height(Fill)
-        .style(theme::canvas)
-        .into();
+    let base: Element<'_, Message> =
+        container(column![header, split_body].width(Fill).height(Fill))
+            .width(Fill)
+            .height(Fill)
+            .style(theme::canvas)
+            .into();
 
     if let Some(custom) = &app.custom_setting {
         let units = custom_units(custom.kind)
@@ -246,13 +247,11 @@ fn sidebar_nav<'a>(active: SettingsSection, locale: Locale) -> Element<'a, Messa
                             IconTone::Secondary
                         },
                     ),
-                    text(label)
-                        .size(13)
-                        .font(if selected {
-                            theme::font_semibold()
-                        } else {
-                            theme::font_medium()
-                        }),
+                    text(label).size(13).font(if selected {
+                        theme::font_semibold()
+                    } else {
+                        theme::font_medium()
+                    }),
                 ]
                 .spacing(9)
                 .align_y(Center),
@@ -493,11 +492,7 @@ fn general_section<'a>(
         }
     }
     if app.update_downloading {
-        let progress = app
-            .update_progress
-            .lock()
-            .map(|p| *p)
-            .unwrap_or_default();
+        let progress = app.update_progress.lock().map(|p| *p).unwrap_or_default();
         let pct = if progress.total == 0 {
             0.0
         } else {
@@ -748,9 +743,8 @@ fn theme_preview_card<'a>(
     let preview_swatch = |bg: Color, card_bg: Color, bar_bg: Color| {
         container(
             column![
-                container(Space::new().height(6).width(Fill)).style(move |_| {
-                    container::Style::default().background(bar_bg)
-                }),
+                container(Space::new().height(6).width(Fill))
+                    .style(move |_| { container::Style::default().background(bar_bg) }),
                 container(
                     column![
                         container(Space::new().height(10).width(Fill)).style(move |_| {
@@ -782,13 +776,11 @@ fn theme_preview_card<'a>(
         .width(Fill)
         .height(Length::Fixed(50.0))
         .style(move |_| {
-            container::Style::default()
-                .background(bg)
-                .border(Border {
-                    color: Color::from_rgba(0.5, 0.5, 0.5, 0.22),
-                    width: 1.0,
-                    radius: 6.0.into(),
-                })
+            container::Style::default().background(bg).border(Border {
+                color: Color::from_rgba(0.5, 0.5, 0.5, 0.22),
+                width: 1.0,
+                radius: 6.0.into(),
+            })
         })
     };
 
@@ -812,13 +804,11 @@ fn theme_preview_card<'a>(
     button(
         column![
             graphic,
-            text(label)
-                .size(12)
-                .font(if selected {
-                    theme::font_semibold()
-                } else {
-                    theme::font_medium()
-                }),
+            text(label).size(12).font(if selected {
+                theme::font_semibold()
+            } else {
+                theme::font_medium()
+            }),
         ]
         .spacing(8)
         .align_x(Center)
@@ -1111,11 +1101,7 @@ fn advanced_section<'a>(
                 })
                 .size(14),
                 pick_list(
-                    localized_choices(
-                        CredentialStorage::ALL,
-                        locale,
-                        Locale::credential_storage,
-                    ),
+                    localized_choices(CredentialStorage::ALL, locale, Locale::credential_storage,),
                     Some(locale.choice(
                         draft.credential_storage,
                         locale.credential_storage(draft.credential_storage),
@@ -1181,13 +1167,11 @@ fn advanced_section<'a>(
                 }),
                 text(name).size(13),
                 Space::new().width(Fill),
-                text(status_text)
-                    .size(12)
-                    .style(if ok {
-                        theme::text_secondary
-                    } else {
-                        theme::text_danger
-                    }),
+                text(status_text).size(12).style(if ok {
+                    theme::text_secondary
+                } else {
+                    theme::text_danger
+                }),
             ]
             .spacing(8)
             .align_y(Center)
@@ -1195,7 +1179,7 @@ fn advanced_section<'a>(
         deps_col = deps_col
             .push(dep_row("rclone".into(), deps.rclone.is_some()))
             .push(dep_row(
-                deps.mount_dependency.clone(),
+                deps.mount_dependency.to_owned(),
                 deps.mount_dependency_installed,
             ))
             .push(dep_row("OpenSSH".into(), deps.openssh.is_some()));

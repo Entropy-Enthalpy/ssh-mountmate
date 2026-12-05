@@ -5,7 +5,9 @@
 
 use std::path::Path;
 
-use iced::widget::{Space, button, column, container, progress_bar, row, scrollable, text, tooltip};
+use iced::widget::{
+    Space, button, column, container, progress_bar, row, scrollable, text, tooltip,
+};
 use iced::{Center, Element, Fill, Length, window};
 use mountmate_core::process::MountStatus;
 use mountmate_core::transfer::TransferSnapshot;
@@ -144,7 +146,10 @@ pub(crate) fn center_view(app: &App) -> Element<'_, Message> {
     } else if totals.pending_files > 0 {
         match locale {
             Locale::English => {
-                format!("Syncing {} file(s) in the background…", totals.pending_files)
+                format!(
+                    "Syncing {} file(s) in the background…",
+                    totals.pending_files
+                )
             }
             Locale::Chinese => format!("正在后台同步 {} 个文件…", totals.pending_files),
         }
