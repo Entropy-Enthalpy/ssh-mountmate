@@ -70,10 +70,6 @@ impl MountFeedbacks {
         self.mounts.get(id)?.transfers.current()
     }
 
-    pub fn transfer_error(&self, id: &str) -> Option<&String> {
-        self.mounts.get(id)?.transfers.visible_error()
-    }
-
     pub fn has_transfer_error(&self, id: &str) -> bool {
         self.mounts
             .get(id)
