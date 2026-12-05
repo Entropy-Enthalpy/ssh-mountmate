@@ -442,7 +442,8 @@ fn general_section<'a>(
                     Locale::English => {
                         "Open-source by SAI (MIT) · SSH/SFTP & parallel storage mounting"
                     }
-                    Locale::Chinese => "由 SAI 开源维护 · MIT 许可 · SSH/SFTP 与超算并行存储挂载工具",
+                    Locale::Chinese =>
+                        "由 SAI 开源维护 · MIT 许可 · SSH/SFTP 与超算并行存储挂载工具",
                 })
                 .size(12)
                 .style(theme::text_secondary),

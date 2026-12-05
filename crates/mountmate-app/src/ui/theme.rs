@@ -653,13 +653,11 @@ pub(crate) fn logo_tile(theme: &Theme, radius: f32) -> container::Style {
     } else {
         Color::WHITE
     };
-    container::Style::default()
-        .background(bg)
-        .border(Border {
-            color: t.divider,
-            width: 1.0,
-            radius: radius.into(),
-        })
+    container::Style::default().background(bg).border(Border {
+        color: t.divider,
+        width: 1.0,
+        radius: radius.into(),
+    })
 }
 
 pub(crate) fn drive_tile(theme: &Theme, mounted: bool, has_error: bool) -> container::Style {
@@ -671,13 +669,11 @@ pub(crate) fn drive_tile(theme: &Theme, mounted: bool, has_error: bool) -> conta
     } else {
         t.subtle
     };
-    container::Style::default()
-        .background(bg)
-        .border(Border {
-            color: Color::TRANSPARENT,
-            width: 0.0,
-            radius: 10.0.into(),
-        })
+    container::Style::default().background(bg).border(Border {
+        color: Color::TRANSPARENT,
+        width: 0.0,
+        radius: 10.0.into(),
+    })
 }
 
 pub(crate) fn mount_pill(theme: &Theme) -> container::Style {

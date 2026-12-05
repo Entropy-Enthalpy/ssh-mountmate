@@ -2,7 +2,9 @@
 //! MountMate backend (`CapacityInfo` soft/hard quotas, `TransferTotals`, and
 //! official SAI brand assets).
 
-use iced::widget::{Space, button, column, container, progress_bar, row, rule, stack, text, tooltip};
+use iced::widget::{
+    Space, button, column, container, progress_bar, row, rule, stack, text, tooltip,
+};
 use iced::{Border, Center, Color, Element, Fill, Length, Theme};
 use mountmate_core::capacity::{CapacityInfo, CapacitySource, InodeInfo};
 use mountmate_core::connection::ConnectionSource;
@@ -456,7 +458,9 @@ pub(crate) fn empty_state<'a>(locale: Locale, can_add: bool) -> Element<'a, Mess
         Locale::English => {
             "One-click access to SAI compute-cluster workspaces alongside any Linux or SSH server."
         }
-        Locale::Chinese => "一键挂载 SAI 并行存储工作区，与计算节点共享海量算例与数据，同时完整支持任意 Linux / SSH 服务器。",
+        Locale::Chinese => {
+            "一键挂载 SAI 并行存储工作区，与计算节点共享海量算例与数据，同时完整支持任意 Linux / SSH 服务器。"
+        }
     };
     let empty_note = locale.text(TextKey::NoSavedConnections);
     let sai_cta = match locale {
