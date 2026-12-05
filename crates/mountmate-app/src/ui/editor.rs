@@ -101,7 +101,7 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
             button(
                 row![
                     icon(Icon::ChevronLeft, 15.0, IconTone::Secondary),
-                    text(locale.text(TextKey::Cancel))
+                    text(locale.text(TextKey::Back))
                         .size(13)
                         .font(theme::font_medium()),
                 ]
@@ -115,21 +115,38 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
         ]
         .spacing(8)
         .align_y(Center),
+        Space::new().width(0),
+    );
+
+    let batch_footer: Element<'_, Message> = row![
+        button(
+            text(locale.text(TextKey::Cancel))
+                .size(13)
+                .font(theme::font_medium()),
+        )
+        .padding([7, 14])
+        .style(theme::button_ghost)
+        .on_press_maybe((!app.editor_saving).then_some(Message::CancelEditor)),
+        Space::new().width(Fill),
         button(
             text(if app.editor_saving {
                 locale.text(TextKey::Saving)
-            } else if draft.source == ConnectionSource::SshConfigBatch {
-                locale.text(TextKey::Import)
             } else {
-                locale.text(TextKey::Save)
+                match locale {
+                    Locale::English => "Import selected",
+                    Locale::Chinese => "导入所选连接",
+                }
             })
             .size(13)
             .font(theme::font_medium()),
         )
-        .padding([6, 16])
+        .padding([7, 18])
         .style(theme::button_primary)
         .on_press_maybe(can_save.then_some(Message::SaveConnection)),
-    );
+    ]
+    .spacing(10)
+    .align_y(Center)
+    .into();
 
     if app.editor_saving {
         return container(
@@ -209,7 +226,7 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
             )));
         }
         import_sections = import_sections.push(controls.freeze(import_body));
-        return editor_page_shell(header, import_sections);
+        return editor_page_shell(header, import_sections, Some(batch_footer));
     }
 
     // -----------------------------------------------------------------------
@@ -224,7 +241,12 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
             },
             locale,
         );
-        let picker = app.editor.sai.view(locale).map(Message::SaiSetup);
+        let sai_configured = sai_setup::State::can_choose_directories(draft);
+        let picker = app
+            .editor
+            .sai
+            .view(locale, sai_configured)
+            .map(Message::SaiSetup);
         let picker = if app.editor.sai.directory_only() {
             picker
         } else {
@@ -235,7 +257,7 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
             sections = sections.push(controls.freeze(source_selector));
         }
         sections = sections.push(stepper).push(picker);
-        return editor_page_shell(header, sections);
+        return editor_page_shell(header, sections, None);
     }
 
     // -----------------------------------------------------------------------
@@ -249,20 +271,26 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
         locked: field_locked,
     };
 
-    let mut page_sections = column![mounted_controls.freeze(source_selector)]
-        .spacing(14)
-        .max_width(820);
+    let sai_configured = sai_setup::State::can_choose_directories(draft);
+    let sai_new_review = draft.source == ConnectionSource::SaiCluster
+        && draft.editing_id.is_none()
+        && sai_configured;
+    let mut page_sections = column![].spacing(14).max_width(820);
+    if !sai_new_review {
+        page_sections = page_sections.push(mounted_controls.freeze(source_selector));
+    }
 
     // SAI 3-step guide + one-click sign-in card
     if draft.source == ConnectionSource::SaiCluster {
-        let step = if sai_setup::State::can_choose_directories(draft) {
-            3
-        } else {
-            1
-        };
-        page_sections = page_sections
-            .push(sai_wizard_stepper(step, locale))
-            .push(mounted_controls.freeze(app.editor.sai.view(locale).map(Message::SaiSetup)));
+        let step = if sai_configured { 3 } else { 1 };
+        page_sections = page_sections.push(sai_wizard_stepper(step, locale)).push(
+            mounted_controls.freeze(
+                app.editor
+                    .sai
+                    .view(locale, sai_configured)
+                    .map(Message::SaiSetup),
+            ),
+        );
     }
 
     // SSH Config host picker (plus single-host vs batch mode switch on new connections)
@@ -412,31 +440,103 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
             page_sections.push(container(advanced_wrapper).width(Fill).style(theme::card));
     }
 
-    editor_page_shell(header, page_sections)
+    let editor_footer = if sai_pre_auth {
+        None
+    } else {
+        let offer_save_and_mount = draft.editing_id.is_none() || !locked;
+        let mut actions = row![
+            button(
+                text(locale.text(TextKey::Cancel))
+                    .size(13)
+                    .font(theme::font_medium()),
+            )
+            .padding([7, 14])
+            .style(theme::button_ghost)
+            .on_press_maybe((!app.editor_saving).then_some(Message::CancelEditor)),
+            Space::new().width(Fill),
+        ]
+        .spacing(10)
+        .align_y(Center);
+
+        if offer_save_and_mount {
+            actions = actions
+                .push(
+                    button(
+                        text(match locale {
+                            Locale::English => "Save only",
+                            Locale::Chinese => "仅保存",
+                        })
+                        .size(13)
+                        .font(theme::font_medium()),
+                    )
+                    .padding([7, 14])
+                    .style(theme::button_secondary)
+                    .on_press_maybe(can_save.then_some(Message::SaveConnection)),
+                )
+                .push(
+                    button(
+                        text(match locale {
+                            Locale::English => "Save & Mount",
+                            Locale::Chinese => "保存并挂载",
+                        })
+                        .size(13)
+                        .font(theme::font_medium()),
+                    )
+                    .padding([7, 18])
+                    .style(theme::button_primary)
+                    .on_press_maybe(can_save.then_some(Message::SaveAndMountConnection)),
+                );
+        } else {
+            actions = actions.push(
+                button(
+                    text(match locale {
+                        Locale::English => "Save changes",
+                        Locale::Chinese => "保存修改",
+                    })
+                    .size(13)
+                    .font(theme::font_medium()),
+                )
+                .padding([7, 18])
+                .style(theme::button_primary)
+                .on_press_maybe(can_save.then_some(Message::SaveConnection)),
+            );
+        }
+        Some(actions.into())
+    };
+
+    editor_page_shell(header, page_sections, editor_footer)
 }
 
 fn editor_page_shell<'a>(
     header: Element<'a, Message>,
     body: impl Into<Element<'a, Message>>,
+    footer: Option<Element<'a, Message>>,
 ) -> Element<'a, Message> {
-    container(
-        column![
-            header,
-            scrollable(
-                container(body.into())
-                    .padding([18, 24])
-                    .width(Fill)
-                    .center_x(Fill),
-            )
-            .height(Fill),
-        ]
-        .width(Fill)
+    let mut layout = column![
+        header,
+        scrollable(
+            container(body.into())
+                .padding([18, 24])
+                .width(Fill)
+                .center_x(Fill),
+        )
         .height(Fill),
-    )
+    ]
     .width(Fill)
-    .height(Fill)
-    .style(theme::canvas)
-    .into()
+    .height(Fill);
+    if let Some(footer) = footer {
+        layout = layout.push(hairline()).push(
+            container(footer)
+                .padding([12, 24])
+                .width(Fill)
+                .style(theme::top_bar),
+        );
+    }
+    container(layout)
+        .width(Fill)
+        .height(Fill)
+        .style(theme::canvas)
+        .into()
 }
 
 fn section_heading<'a>(title: &'a str, subtitle: Option<&'a str>) -> Element<'a, Message> {

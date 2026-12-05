@@ -376,7 +376,7 @@ fn storage_section_header<'a>(is_sai: bool, title: &'a str, count: usize) -> Ele
         .into()
 }
 
-fn directory_display_parts(remote_path: &str) -> (String, Option<String>) {
+fn directory_display_parts(remote_path: &str, locale: Locale) -> (String, Option<String>) {
     let trimmed = remote_path.trim();
     if trimmed.is_empty() || trimmed == "~" {
         return ("~".to_owned(), None);
@@ -384,6 +384,27 @@ fn directory_display_parts(remote_path: &str) -> (String, Option<String>) {
     let clean = trimmed.trim_end_matches('/');
     if clean.is_empty() {
         return ("/".to_owned(), None);
+    }
+    let segments: Vec<&str> = clean.split('/').filter(|part| !part.is_empty()).collect();
+    if segments.len() == 2 && segments[0] == "home" {
+        let title = match locale {
+            Locale::English => "Personal".to_owned(),
+            Locale::Chinese => "个人目录".to_owned(),
+        };
+        return (title, Some(trimmed.to_owned()));
+    }
+    if segments.len() == 3 && segments[0] == "org" {
+        let org = segments[1];
+        let leaf = segments[2];
+        let title = if leaf == "share" {
+            match locale {
+                Locale::English => format!("{org} · Shared"),
+                Locale::Chinese => format!("{org} · 共享目录"),
+            }
+        } else {
+            format!("{org} / {leaf}")
+        };
+        return (title, Some(trimmed.to_owned()));
     }
     if let Some((_, last)) = clean.rsplit_once('/')
         && !last.is_empty()
@@ -1532,7 +1553,7 @@ fn cluster_group_card<'a>(
         for target in targets {
             card_col = card_col
                 .push(hairline())
-                .push(cluster_directory_row(app, target, is_sai, locale));
+                .push(cluster_directory_row(app, target, locale));
         }
     }
 
@@ -1542,7 +1563,6 @@ fn cluster_group_card<'a>(
 fn cluster_directory_row<'a>(
     app: &'a App,
     target: &'a ServerConfig,
-    is_sai: bool,
     locale: Locale,
 ) -> Element<'a, Message> {
     let id = &target.id;
@@ -1554,9 +1574,9 @@ fn cluster_directory_row<'a>(
     let mounted = status == MountStatus::Mounted && !unavailable;
     let tone = status_tone(status, unavailable, error.is_some());
 
-    let (dir_title, full_path_note) = directory_display_parts(&target.remote_path);
+    let (dir_title, full_path_note) = directory_display_parts(&target.remote_path, locale);
     let tile = drive_tile_with_dot(
-        is_sai && mounted,
+        false,
         Icon::FolderOpen,
         mounted,
         error.is_some() || unavailable,

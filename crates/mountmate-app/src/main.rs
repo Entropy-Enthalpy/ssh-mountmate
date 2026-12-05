@@ -732,6 +732,7 @@ struct App {
     terminal_error: Option<(String, String)>,
     custom_setting: Option<CustomSettingDraft>,
     editor_saving: bool,
+    mount_after_save_server_id: Option<String>,
     pending_delete: Option<String>,
     settings_recovery_dialog: Option<String>,
     status: String,
@@ -1383,6 +1384,7 @@ enum Message {
     SshHostSelected(String),
     SshImportActionChanged(usize, ImportAction),
     SaveConnection,
+    SaveAndMountConnection,
     ConnectionSaved(Result<ServerMutation, String>),
     SettingsFieldChanged(SettingsField, String),
     BrowseCacheRoot,
@@ -1869,6 +1871,7 @@ impl App {
             terminal_error: None,
             custom_setting: None,
             editor_saving: false,
+            mount_after_save_server_id: None,
             pending_delete: None,
             settings_recovery_dialog,
             program_log: {
@@ -3345,6 +3348,7 @@ impl App {
                     self.editor.import_plan = None;
                     self.editor.import_actions.clear();
                     self.editor.notice = None;
+                    self.mount_after_save_server_id = None;
                     self.invalidate_mountpoint_preflight();
                     self.navigation.show(Screen::Connections);
                     self.status = self
@@ -3907,9 +3911,11 @@ impl App {
                     *selected = action;
                 }
             }
-            Message::SaveConnection => return self.save_connection(),
+            Message::SaveConnection => return self.save_connection(false),
+            Message::SaveAndMountConnection => return self.save_connection(true),
             Message::ConnectionSaved(result) => {
                 self.editor_saving = false;
+                let mount_server_id = self.mount_after_save_server_id.take();
                 match result {
                     Ok(outcome) => {
                         let terminal_task = self.reconcile_interactive_sessions(&outcome.servers);
@@ -3929,11 +3935,27 @@ impl App {
                                 .warning
                                 .unwrap_or_else(|| locale.text(TextKey::ConnectionSaved).into()),
                         );
-                        return Task::batch([
+                        let mut tasks = vec![
                             terminal_task,
                             self.status_task(StatusPublishPolicy::Silent, None),
                             self.reconcile_startup_task(),
-                        ]);
+                        ];
+                        if let Some(server_id) = mount_server_id
+                            && let Some(server) = self.servers.iter().find(|s| s.id == server_id)
+                        {
+                            let target_ids: Vec<String> = server
+                                .mount_targets()
+                                .into_iter()
+                                .map(|target| target.id)
+                                .filter(|id| self.mount_status(id) != Some(MountStatus::Mounted))
+                                .collect();
+                            for target_id in target_ids {
+                                tasks.push(
+                                    self.start_mount_operation(target_id, MountOperation::Mount),
+                                );
+                            }
+                        }
+                        return Task::batch(tasks);
                     }
                     Err(error) => {
                         self.editor.notice = Some(error.clone());
@@ -5218,7 +5240,7 @@ impl App {
             && self.mapping_can_modify(id)
     }
 
-    fn save_connection(&mut self) -> Task<Message> {
+    fn save_connection(&mut self, mount_after_save: bool) -> Task<Message> {
         if self.editor_saving || self.connection_list_saving || self.editor.sai.in_progress() {
             return Task::none();
         }
@@ -5248,6 +5270,7 @@ impl App {
                 return Task::none();
             }
             self.editor_saving = true;
+            self.mount_after_save_server_id = mount_after_save.then(|| previous.id.clone());
             let paths = self.paths.clone();
             return Task::perform(
                 async move {
@@ -5301,6 +5324,7 @@ impl App {
         };
         self.editor.notice = None;
         self.editor_saving = true;
+        self.mount_after_save_server_id = mount_after_save.then(|| validated.server.id.clone());
         self.status = self
             .program_log
             .info(self.locale().text(TextKey::SavingConnection).into());
@@ -5487,6 +5511,7 @@ impl App {
         }
         self.editor.notice = None;
         self.editor_saving = true;
+        self.mount_after_save_server_id = None;
         self.status = self
             .program_log
             .info(self.locale().saving_connections(updates.len()));

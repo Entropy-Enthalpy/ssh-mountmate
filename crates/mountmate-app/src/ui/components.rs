@@ -303,49 +303,114 @@ pub(crate) fn capacity_strip<'a>(
     content.into()
 }
 
+fn format_grouped_u64(value: u64) -> String {
+    let digits = value.to_string();
+    let len = digits.len();
+    let mut out = String::with_capacity(len + len / 3);
+    for (idx, ch) in digits.chars().enumerate() {
+        if idx > 0 && (len - idx).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn format_inode_count(count: u64, locale: Locale) -> String {
+    match locale {
+        Locale::Chinese => {
+            if count >= 100_000_000 {
+                format!("{:.1} 亿", count as f64 / 100_000_000.0)
+            } else if count >= 10_000 {
+                format!("{:.1} 万", count as f64 / 10_000.0)
+            } else {
+                format_grouped_u64(count)
+            }
+        }
+        Locale::English => {
+            if count >= 1_000_000 {
+                format!("{:.1}M", count as f64 / 1_000_000.0)
+            } else if count >= 1_000 {
+                format!("{:.1}K", count as f64 / 1_000.0)
+            } else {
+                count.to_string()
+            }
+        }
+    }
+}
+
 fn inode_warning_strip<'a>(inode: &InodeInfo, locale: Locale) -> Element<'a, Message> {
     let pct = quota_usage_percent(inode.used, inode.total);
-    let tone = progress_tone_for_percent(pct, inode.soft_limit_exceeded());
-    let label = match locale {
+    let danger = inode.used >= inode.total || pct >= 95.0;
+    let used_short = format_inode_count(inode.used, locale);
+    let total_short = format_inode_count(inode.total, locale);
+    let label = if inode.used > inode.total {
+        match locale {
+            Locale::English => format!("Files {used_short} / {total_short} · Over limit"),
+            Locale::Chinese => format!("文件数 {used_short} / {total_short} · 已超上限"),
+        }
+    } else if inode.used == inode.total {
+        match locale {
+            Locale::English => format!("Files {used_short} / {total_short} · Full"),
+            Locale::Chinese => format!("文件数 {used_short} / {total_short} · 已满"),
+        }
+    } else if inode.soft_limit_exceeded() {
+        match locale {
+            Locale::English => format!("Files {used_short} / {total_short} · Soft limit"),
+            Locale::Chinese => format!("文件数 {used_short} / {total_short} · 超软上限"),
+        }
+    } else {
+        match locale {
+            Locale::English => format!("Files {used_short} / {total_short} ({}%)", inode.percent),
+            Locale::Chinese => format!("文件数 {used_short} / {total_short}（{}%）", inode.percent),
+        }
+    };
+
+    let exact_detail = match locale {
         Locale::English => format!(
-            "File count: {} / {} ({}%)",
-            inode.used, inode.total, inode.percent
+            "Exact file count: {} / {}",
+            format_grouped_u64(inode.used),
+            format_grouped_u64(inode.total)
         ),
         Locale::Chinese => format!(
-            "文件数配额：{} / {}（{}%）",
-            inode.used, inode.total, inode.percent
+            "当前文件数：{} / {}",
+            format_grouped_u64(inode.used),
+            format_grouped_u64(inode.total)
         ),
     };
-    let mut header = row![
-        icon(
-            Icon::Alert,
-            12.0,
-            if tone == ProgressTone::Danger {
-                IconTone::Danger
-            } else {
-                IconTone::Warning
-            },
-        ),
-        text(label).size(11).style(if tone == ProgressTone::Danger {
-            theme::text_danger
-        } else {
-            theme::text_secondary
-        }),
-        quota_bar_with_soft_limit(pct, inode.soft_limit_percent(), tone),
-    ]
-    .spacing(6)
-    .align_y(Center);
-    if let Some(tip) = inode_soft_limit_help(inode, locale) {
-        header = header.push(tooltip(
-            container(icon(Icon::Info, 12.0, IconTone::Muted)).padding([0, 2]),
-            container(text(tip).size(12))
-                .padding([8, 10])
-                .max_width(260)
-                .style(theme::tooltip_card),
-            tooltip::Position::Top,
-        ));
-    }
-    header.into()
+    let tip = match inode_soft_limit_help(inode, locale) {
+        Some(extra) => format!("{exact_detail}\n{extra}"),
+        None => exact_detail,
+    };
+
+    let pill = container(
+        row![
+            icon(
+                Icon::Alert,
+                12.0,
+                if danger {
+                    IconTone::Danger
+                } else {
+                    IconTone::Warning
+                },
+            ),
+            text(label).size(11).font(theme::font_medium()),
+        ]
+        .spacing(5)
+        .align_y(Center),
+    )
+    .padding([2, 8])
+    .style(move |t| theme::status_pill(t, danger));
+
+    tooltip(
+        pill,
+        container(text(tip).size(12))
+            .padding([8, 10])
+            .max_width(280)
+            .style(theme::tooltip_card),
+        tooltip::Position::Top,
+    )
+    .into()
 }
 
 pub(crate) fn progress_tone_for_percent(percent: f32, soft_exceeded: bool) -> ProgressTone {

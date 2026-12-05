@@ -4,7 +4,9 @@ use crate::program_log::Level;
 use crate::ui::components::{StatusTone, hairline, sai_micro_badge, status_dot};
 use crate::ui::svg_icons::{Icon, IconTone, icon};
 use crate::ui::theme;
-use iced::widget::{Space, button, column, container, pick_list, row, scrollable, text, text_input};
+use iced::widget::{
+    Space, button, column, container, pick_list, row, scrollable, text, text_input,
+};
 use iced::{Center, Element, Fill, Font, Length, Task, clipboard};
 use mountmate_core::connection::{ConnectionDraft, ConnectionSource};
 use mountmate_sai::{
@@ -724,11 +726,52 @@ impl State {
             Message::BrowserOpened(generation, ok)
         })
     }
-    pub fn view(&self, locale: Locale) -> Element<'_, Message> {
+    pub fn view(&self, locale: Locale, configured: bool) -> Element<'_, Message> {
         let tr = |en, zh| match locale {
             Locale::English => en,
             Locale::Chinese => zh,
         };
+        if !self.in_progress() && (self.ready || configured) && self.error.is_none() {
+            let status_row = row![
+                icon(Icon::Check, 16.0, IconTone::Success),
+                column![
+                    text(tr("SAI account authorized", "SAI 账号已授权"))
+                        .size(14)
+                        .font(theme::font_semibold()),
+                    text(tr(
+                        "Review mount directories below, then click Save & Mount.",
+                        "确认下方挂载目录后，点击底部「保存并挂载」即可直接使用。",
+                    ))
+                    .size(12)
+                    .style(theme::text_secondary),
+                ]
+                .spacing(2)
+                .width(Fill),
+                button(
+                    text(tr("Choose directories", "重选目录"))
+                        .size(12)
+                        .font(theme::font_medium()),
+                )
+                .padding([6, 12])
+                .style(theme::button_secondary)
+                .on_press(Message::ChooseDirectories),
+                button(
+                    text(tr("Re-authorize", "重新授权"))
+                        .size(12)
+                        .font(theme::font_medium()),
+                )
+                .padding([6, 10])
+                .style(theme::button_ghost)
+                .on_press(Message::Start),
+            ]
+            .spacing(10)
+            .align_y(Center);
+            return container(status_row)
+                .padding([12, 16])
+                .width(Fill)
+                .style(theme::card)
+                .into();
+        }
         let picking_directories = self.session.is_some() && !self.pending && self.login.is_none();
         let choices = if picking_directories {
             self.available_connections()

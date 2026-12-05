@@ -764,6 +764,27 @@ pub(crate) fn pill_badge(theme: &Theme) -> container::Style {
         })
 }
 
+pub(crate) fn status_pill(theme: &Theme, danger: bool) -> container::Style {
+    let t = tokens(theme);
+    let (bg, fg, border_color) = if danger {
+        (t.danger_soft, t.danger, with_alpha(t.danger, 0.28))
+    } else {
+        (
+            with_alpha(t.warning, if t.dark { 0.16 } else { 0.12 }),
+            t.warning,
+            with_alpha(t.warning, 0.30),
+        )
+    };
+    container::Style::default()
+        .background(bg)
+        .color(fg)
+        .border(Border {
+            color: border_color,
+            width: 1.0,
+            radius: 999.0.into(),
+        })
+}
+
 pub(crate) fn accent_badge(theme: &Theme) -> container::Style {
     let t = tokens(theme);
     container::Style::default()
