@@ -174,7 +174,19 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
     // -----------------------------------------------------------------------
     // Scenario selector (new connection) or compact source row (editing)
     // -----------------------------------------------------------------------
-    let source_selector: Element<'_, Message> = if draft.editing_id.is_none() {
+    let source_selector: Element<'_, Message> = if app.directory_link.editing() {
+        container(
+            text(match locale {
+                Locale::English => "Save this connection to open the selected directory.",
+                Locale::Chinese => "保存连接后将打开所选目录。",
+            })
+            .size(13),
+        )
+        .padding([10, 12])
+        .width(Fill)
+        .style(theme::subtle_panel)
+        .into()
+    } else if draft.editing_id.is_none() {
         scenario_cards(draft.source, locale, locked)
     } else {
         let source_options = localized_choices(
@@ -451,7 +463,21 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
         .spacing(10)
         .align_y(Center);
 
-        if offer_save_and_mount {
+        if app.directory_link.editing() {
+            actions = actions.push(
+                button(
+                    text(match locale {
+                        Locale::English => "Save & Open",
+                        Locale::Chinese => "保存并打开",
+                    })
+                    .size(13)
+                    .font(theme::font_medium()),
+                )
+                .padding([7, 18])
+                .style(theme::button_primary)
+                .on_press_maybe(can_save.then_some(Message::SaveConnection)),
+            );
+        } else if offer_save_and_mount {
             actions = actions
                 .push(
                     button(

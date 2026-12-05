@@ -28,6 +28,8 @@ pub struct MountIdentity {
 pub struct MountedRoot {
     file: File,
     path: PathBuf,
+    #[cfg(windows)]
+    shell_mountpoint: PathBuf,
     identity: MountIdentity,
 }
 
@@ -43,6 +45,12 @@ impl MountedRoot {
 
     pub fn identity(&self) -> &MountIdentity {
         &self.identity
+    }
+
+    /// Resolve the held directory to the still-bound Explorer mount path.
+    #[cfg(windows)]
+    pub fn explorer_path(&self, folder: &MountedDirectory) -> io::Result<PathBuf> {
+        native::explorer_path(self, folder)
     }
 }
 

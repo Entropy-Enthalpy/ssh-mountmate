@@ -1,5 +1,5 @@
 use crate::i18n::Locale;
-use mountmate_core::connection::ConnectionSource;
+use mountmate_core::connection::{ConnectionDraft, ConnectionSource};
 use mountmate_core::model::{AuthMethod, ConnectionMethod, ServerConfig};
 use mountmate_core::paths::AppPaths;
 use mountmate_core::runtime::RuntimeError;
@@ -18,6 +18,7 @@ pub(crate) enum OpenError {
     Denied,
     MissingKey,
     MissingConnection,
+    ConnectionSettings,
     Remount,
     UnverifiedVolume,
     Mount,
@@ -44,6 +45,10 @@ impl OpenError {
             Self::MissingConnection => (
                 "Choose this directory in the matching SAI connection and save it.",
                 "请在对应的 SAI 连接中选择此目录并保存。",
+            ),
+            Self::ConnectionSettings => (
+                "Saved connections could not be read. Check the connection settings and try again.",
+                "无法读取已保存连接，请检查连接配置后重试。",
             ),
             Self::Mount => (
                 "The directory mount could not be verified. Check the connection and trusted host key.",
@@ -99,25 +104,39 @@ fn check_active(dispatch: &DirectoryDispatch) -> Result<(), OpenError> {
     }
 }
 
+#[cfg(test)]
 fn select_mapping(
     servers: &[ServerConfig],
     grant: &AuthorizedDirectory,
     key: &Path,
 ) -> Result<ServerConfig, OpenError> {
+    select_mapping_choice(servers, grant, key, None)
+}
+
+fn matching_connection(server: &ServerConfig, grant: &AuthorizedDirectory, key: &Path) -> bool {
     let endpoint = &grant.connection;
+    server.source == ConnectionSource::SaiCluster.as_str()
+        && server.connection_method == ConnectionMethod::Native
+        && server.auth == AuthMethod::Key
+        && server.host.eq_ignore_ascii_case(&endpoint.host)
+        && server.port.parse::<u16>().ok() == Some(endpoint.port)
+        && server.user == endpoint.username
+        && Path::new(&server.key_file) == key
+}
+
+fn select_mapping_choice(
+    servers: &[ServerConfig],
+    grant: &AuthorizedDirectory,
+    key: &Path,
+    selected: Option<&str>,
+) -> Result<ServerConfig, OpenError> {
     let mut matches = servers
         .iter()
-        .filter(|server| {
-            server.source == ConnectionSource::SaiCluster.as_str()
-                && server.connection_method == ConnectionMethod::Native
-                && server.auth == AuthMethod::Key
-                && server.host.eq_ignore_ascii_case(&endpoint.host)
-                && server.port.parse::<u16>().ok() == Some(endpoint.port)
-                && server.user == endpoint.username
-                && Path::new(&server.key_file) == key
-        })
+        .filter(|server| matching_connection(server, grant, key))
         .flat_map(ServerConfig::mount_targets)
-        .filter(|target| target.remote_path == grant.root.path);
+        .filter(|target| {
+            target.remote_path == grant.root.path && selected.is_none_or(|id| target.id == id)
+        });
     let target = matches.next().ok_or(OpenError::MissingConnection)?;
     if matches.next().is_some() {
         return Err(OpenError::MissingConnection);
@@ -129,9 +148,85 @@ fn configured_mapping(
     paths: &AppPaths,
     grant: &AuthorizedDirectory,
     key: &Path,
+    selected: Option<&str>,
 ) -> Result<ServerConfig, OpenError> {
-    let servers = storage::load_servers(paths).map_err(|_| OpenError::MissingConnection)?;
-    select_mapping(&servers, grant, key)
+    let servers = storage::load_servers(paths).map_err(|_| OpenError::ConnectionSettings)?;
+    select_mapping_choice(&servers, grant, key, selected)
+}
+
+#[derive(Clone)]
+pub(crate) struct MappingRecovery {
+    pub(crate) grant: AuthorizedDirectory,
+    key: PathBuf,
+    pub(crate) connections: Vec<(String, String)>,
+    pub(crate) targets: Vec<(String, String)>,
+}
+
+impl std::fmt::Debug for MappingRecovery {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("MappingRecovery")
+    }
+}
+
+impl MappingRecovery {
+    fn new(servers: &[ServerConfig], grant: AuthorizedDirectory, key: PathBuf) -> Self {
+        let matched: Vec<_> = servers
+            .iter()
+            .filter(|server| matching_connection(server, &grant, &key))
+            .collect();
+        Self {
+            connections: matched
+                .iter()
+                .map(|server| (server.id.clone(), server.display_name().into()))
+                .collect(),
+            targets: matched
+                .iter()
+                .flat_map(|server| server.mount_targets())
+                .filter(|target| target.remote_path == grant.root.path)
+                .map(|target| {
+                    (
+                        target.id.clone(),
+                        format!("{} · {}", target.display_name(), target.mountpoint),
+                    )
+                })
+                .collect(),
+            grant,
+            key,
+        }
+    }
+
+    pub(crate) fn draft(
+        &self,
+        servers: &[ServerConfig],
+        id: Option<&str>,
+    ) -> Option<ConnectionDraft> {
+        let mut draft = if let Some(id) = id {
+            let server = servers.iter().find(|server| {
+                server.id == id && matching_connection(server, &self.grant, &self.key)
+            })?;
+            ConnectionDraft::from_server(server)
+        } else {
+            let mut draft = ConnectionDraft::default();
+            draft.source = ConnectionSource::SaiCluster;
+            draft.name = format!(
+                "SAI-{}-{}",
+                self.grant.connection.site_id, self.grant.root.display_name
+            );
+            draft.host = self.grant.connection.host.clone();
+            draft.port = self.grant.connection.port.to_string();
+            draft.user = self.grant.connection.username.clone();
+            draft.key_file = self.key.to_string_lossy().into_owned();
+            draft
+        };
+        mountmate_sai::apply_selected_roots(&mut draft, std::slice::from_ref(&self.grant.root));
+        Some(draft)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum OpenResult {
+    Opened(Box<crate::sai_directory_reuse::Binding>),
+    NeedsMapping(Box<MappingRecovery>),
 }
 
 async fn current_access(
@@ -152,10 +247,20 @@ pub(crate) async fn open(
     paths: AppPaths,
     app_root: PathBuf,
     active: Arc<DirectoryDispatch>,
-) -> Result<(), OpenError> {
+    selected: Option<String>,
+) -> Result<OpenResult, OpenError> {
     check_active(&active)?;
     let (grant, key) = current_access(&session, &request, &paths).await?;
-    let target = configured_mapping(&paths, &grant, &key)?;
+    let servers = storage::load_servers(&paths).map_err(|_| OpenError::ConnectionSettings)?;
+    let target = match select_mapping_choice(&servers, &grant, &key, selected.as_deref()) {
+        Ok(target) => target,
+        Err(OpenError::MissingConnection) => {
+            return Ok(OpenResult::NeedsMapping(Box::new(MappingRecovery::new(
+                &servers, grant, key,
+            ))));
+        }
+        Err(error) => return Err(error),
+    };
     let service = MountService::new(paths.clone(), app_root);
     let read_only = grant.root.role == MountRole::Read;
     let prepare_service = service.clone();
@@ -174,6 +279,8 @@ pub(crate) async fn open(
     .await
     .map_err(|_| OpenError::Mount)??;
 
+    let binding_target = target.clone();
+    let binding_request = request.clone();
     let result = async {
         check_active(&active)?;
         if mount.mount_identity.is_none() {
@@ -182,7 +289,7 @@ pub(crate) async fn open(
         let (current, current_key) = current_access(&session, &request, &paths).await?;
         if current != grant
             || current_key != key
-            || configured_mapping(&paths, &current, &current_key)? != target
+            || configured_mapping(&paths, &current, &current_key, Some(&target.id))? != target
         {
             return Err(OpenError::Denied);
         }
@@ -202,14 +309,23 @@ pub(crate) async fn open(
         .await
         .map_err(|_| OpenError::NotDirectory)?
     }
-    .await;
+    .await
+    .and_then(|()| {
+        crate::sai_directory_reuse::Binding::new(
+            &binding_request,
+            binding_target,
+            read_only,
+            mount.clone(),
+        )
+        .ok_or(OpenError::UnverifiedVolume)
+    });
     if created && result.is_err() {
         tokio::task::spawn_blocking(move || service.unmount_directory_if_current(&mount))
             .await
             .map_err(|_| OpenError::Cleanup)?
             .map_err(|_| OpenError::Cleanup)?;
     }
-    result
+    result.map(|binding| OpenResult::Opened(Box::new(binding)))
 }
 
 #[cfg(test)]
@@ -253,6 +369,24 @@ mod tests {
         let select =
             |saved: &ServerConfig| select_mapping(std::slice::from_ref(saved), &grant, key);
         assert_eq!(select(&saved), Err(OpenError::MissingConnection));
+        let recovery =
+            MappingRecovery::new(std::slice::from_ref(&saved), grant.clone(), key.into());
+        let draft = recovery
+            .draft(std::slice::from_ref(&saved), Some(&saved.id))
+            .unwrap();
+        assert_eq!(draft.remote_path, saved.remote_path);
+        assert_eq!(draft.mounts.len(), 1);
+        assert_eq!(draft.mounts[0].remote_path, grant.root.path);
+        assert!(saved.mounts.is_empty());
+        assert!(
+            recovery
+                .draft(std::slice::from_ref(&saved), Some("other"))
+                .is_none()
+        );
+        let new = recovery.draft(&[], None).unwrap();
+        assert_eq!(new.remote_path, grant.root.path);
+        assert_eq!(new.key_file, saved.key_file);
+        assert!(!new.auto_mount_at_login);
         let mapping = MountMapping {
             id: "results".into(),
             remote_path: grant.root.path.clone(),
@@ -284,5 +418,18 @@ mod tests {
             ..mapping
         });
         assert_eq!(select(&saved), Err(OpenError::MissingConnection));
+        let chosen =
+            select_mapping_choice(std::slice::from_ref(&saved), &grant, key, Some(&target.id))
+                .unwrap();
+        assert_eq!(chosen, target);
+        assert!(
+            select_mapping_choice(
+                std::slice::from_ref(&saved),
+                &grant,
+                key,
+                Some("stale-target")
+            )
+            .is_err()
+        );
     }
 }
